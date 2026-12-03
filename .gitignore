@@ -1,0 +1,24 @@
+cat > .gitignore <<'EOF'
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+
+# Research and experiments
+/experiments/
+/TZ.pdf
+/tavily*.json
+/board.excalidraw
+EOF
