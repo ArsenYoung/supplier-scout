@@ -15,3 +15,7 @@ class Settings(BaseSettings):
     tavily_api_key: SecretStr | None = None
     tavily_timeout_s: float = Field(default=10.0, gt=0, allow_inf_nan=False)
     tavily_max_results: int = Field(default=6, ge=1, le=20)
+    gemini_api_key: SecretStr | None = None
+    gemini_timeout_s: float = Field(default=15.0, gt=0, allow_inf_nan=False)
+    gemini_max_source_chars: int = Field(default=12_000, gt=0)
+    gemini_max_output_tokens: int = Field(default=1800, gt=0)

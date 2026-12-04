@@ -92,3 +92,61 @@ def test_tavily_settings_reject_invalid_limits(tavily_environment, variable, val
         Settings()
 
     assert error.value.errors()[0]["loc"] == (variable.lower(),)
+
+
+@pytest.fixture
+def gemini_environment(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    for variable in (
+        "GEMINI_API_KEY", "GEMINI_TIMEOUT_S", "GEMINI_MAX_SOURCE_CHARS", "GEMINI_MAX_OUTPUT_TOKENS",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    return monkeypatch
+
+
+def test_gemini_defaults_allow_startup_without_key(gemini_environment):
+    from app.config import Settings
+
+    assert Settings().model_dump(include={
+        "gemini_api_key", "gemini_timeout_s", "gemini_max_source_chars", "gemini_max_output_tokens",
+    }) == {
+        "gemini_api_key": None,
+        "gemini_timeout_s": 15.0,
+        "gemini_max_source_chars": 12_000,
+        "gemini_max_output_tokens": 1800,
+    }
+
+
+def test_gemini_settings_read_environment_and_mask_the_key(gemini_environment):
+    from app.config import Settings
+
+    gemini_environment.setenv("GEMINI_API_KEY", "test-gemini-config-key")
+    gemini_environment.setenv("GEMINI_TIMEOUT_S", "2.5")
+    gemini_environment.setenv("GEMINI_MAX_SOURCE_CHARS", "1500")
+    gemini_environment.setenv("GEMINI_MAX_OUTPUT_TOKENS", "800")
+    settings = Settings()
+
+    assert settings.model_dump(include={
+        "gemini_api_key", "gemini_timeout_s", "gemini_max_source_chars", "gemini_max_output_tokens",
+    }) == {
+        "gemini_api_key": SecretStr("test-gemini-config-key"),
+        "gemini_timeout_s": 2.5,
+        "gemini_max_source_chars": 1500,
+        "gemini_max_output_tokens": 800,
+    }
+    assert "test-gemini-config-key" not in repr(settings)
+
+
+@pytest.mark.parametrize(("variable", "value"), [
+    ("GEMINI_TIMEOUT_S", "0"), ("GEMINI_TIMEOUT_S", "inf"),
+    ("GEMINI_MAX_SOURCE_CHARS", "0"), ("GEMINI_MAX_OUTPUT_TOKENS", "-1"),
+])
+def test_gemini_settings_reject_invalid_limits(gemini_environment, variable, value):
+    from app.config import Settings
+
+    gemini_environment.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as error:
+        Settings()
+
+    assert error.value.errors()[0]["loc"] == (variable.lower(),)
