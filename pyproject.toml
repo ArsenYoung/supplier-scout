@@ -8,13 +8,14 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi",
+    "httpx",
     "pydantic>=2,<3",
     "pydantic-settings>=2,<3",
     "uvicorn",
 ]
 
 [project.optional-dependencies]
-test = ["httpx", "pytest"]
+test = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["app", "app.*"]
