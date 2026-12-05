@@ -1,6 +1,9 @@
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import AnyHttpUrl, BaseModel, ConfigDict, StringConstraints, field_validator
+
+DEFAULT_MAX_SOURCE_CHARS = 12_000
 
 
 class SourceDocument(BaseModel):
@@ -15,6 +18,16 @@ class SourceDocument(BaseModel):
         if not value.strip():
             raise ValueError("must not be blank")
         return value
+
+
+def source_excerpt(source: SourceDocument, max_source_chars: int) -> tuple[str, str]:
+    limit = max(0, max_source_chars)
+    title = (source.title or "")[:limit]
+    return title, source.content[:limit - len(title)]
+
+
+def normalize_whitespace(text: str) -> str:
+    return " ".join(text.split())
 
 
 class SearchRequest(BaseModel):
@@ -37,7 +50,7 @@ class Evidence(EvidenceQuote):
     source_id: str
 
 
-class SupplierFacts(BaseModel):
+class SupplierDetails(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     name: str
@@ -45,9 +58,7 @@ class SupplierFacts(BaseModel):
     product_match: Literal["exact", "related", "mismatch"] | None
     is_b2b: bool | None
     location: str | None
-    location_matches_region: bool | None
     delivery_regions: str | None
-    delivery_to_target: Literal["confirmed", "not_served"] | None
     phone: str | None
     email: str | None
     website: str | None
@@ -63,7 +74,28 @@ class SupplierFacts(BaseModel):
         return value
 
 
+class SupplierFacts(SupplierDetails):
+    location_matches_region: bool | None
+    delivery_to_target: Literal["confirmed", "not_served"] | None
+
+
 class SupplierCandidate(SupplierFacts):
     source_id: str
     source_url: AnyHttpUrl
     evidence: list[Evidence]
+
+
+class GeoStatus(StrEnum):
+    DELIVERY_CONFIRMED = "delivery_confirmed"
+    LOCAL_DELIVERY_UNKNOWN = "local_delivery_unknown"
+    NEEDS_CLARIFICATION = "needs_clarification"
+
+
+class Supplier(SupplierDetails):
+    product_match: Literal["exact", "related"]
+    is_b2b: Literal[True]
+    website: AnyHttpUrl | None
+    evidence: list[Evidence]
+    sources: dict[str, AnyHttpUrl]
+    geo_status: GeoStatus
+    contact_available: bool
