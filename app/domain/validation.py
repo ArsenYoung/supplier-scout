@@ -31,6 +31,17 @@ _COMMERCIAL_PREFIXES = {
     "min_order": ("минимальный заказ: ", "при заказе "),
     "delivery_terms": ("условия доставки: ",),
 }
+_CONTACT_HEADING = re.compile(r"Контакты(?: компании)?(?:: ?| )(?P<name>.+)", re.IGNORECASE)
+_LINKED_LOGO = re.compile(r"\[!\[(?P<name>[^\]]+)\]\([^()]+\)\]\(/\)")
+_CONTACT_ENTRY = (
+    rf"(?:Телефоны?\n(?:\[{_PHONE.pattern}\]\(tel:[+\d]+\)|{_PHONE.pattern})"
+    rf"|(?:E-mail|Электронная почта)\n(?:\[{_EMAIL.pattern}\]\(mailto:[^\s)]+\)|{_EMAIL.pattern}))"
+)
+_ADDRESS_BLOCK = re.compile(
+    rf"^(?P<heading>[^\n]+)\n(?P<contacts>(?:{_CONTACT_ENTRY}\n)*)"
+    r"Адрес(?:\n|: *)(?P<address>[^\n]+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _literal_pattern(value: str) -> str:
@@ -190,6 +201,21 @@ def _delivery_mentions(quote: str, territory: str) -> bool:
     )
 
 
+def _location_blocks(content: str, name: str, address: str) -> list[str]:
+    lines = "\n".join(normalize_whitespace(line) for line in content.splitlines() if line.strip())
+    blocks = []
+    for match in _ADDRESS_BLOCK.finditer(lines):
+        heading = _CONTACT_HEADING.fullmatch(match["heading"])
+        # A standalone logo identifies the owner only in a structured contact block.
+        if heading is None and match["contacts"]:
+            heading = _LINKED_LOGO.fullmatch(match["heading"])
+        if heading is None or heading["name"].casefold() != name.casefold():
+            continue
+        if match["address"].casefold() == address.casefold():
+            blocks.append(normalize_whitespace(match[0]))
+    return blocks
+
+
 def _geo_status(
     candidate: SupplierCandidate,
     region: str,
@@ -198,12 +224,6 @@ def _geo_status(
     anchors: set[str],
     other_anchors: set[str],
 ) -> GeoStatus | None:
-    if candidate.location:
-        for field in ("location", "location_matches_region"):
-            supported[field] = [
-                item for item in evidence[field]
-                if _contains(item.quote, candidate.name) and _contains(item.quote, candidate.location)
-            ]
     if candidate.delivery_regions:
         supported["delivery_regions"] = [
             item for item in _offer_evidence(evidence["delivery_regions"], anchors, other_anchors)
@@ -246,6 +266,7 @@ def _validate_candidate(
     source: SourceDocument,
     request: SearchRequest,
     texts: tuple[str, str],
+    content: str,
     anchors: set[str],
     other_anchors: set[str],
 ) -> Supplier | None:
@@ -272,6 +293,19 @@ def _validate_candidate(
     }
     if not all(supported.values()):
         return None
+
+    if candidate.location:
+        name = normalize_whitespace(candidate.name)
+        address = normalize_whitespace(candidate.location)
+        blocks = _location_blocks(content, name, address)
+        for field in ("location", "location_matches_region"):
+            supported[field] = [
+                item for item in evidence[field]
+                if _contains(item.quote, address) and (
+                    _contains(item.quote, name)
+                    or any(normalize_whitespace(item.quote) in block for block in blocks)
+                )
+            ]
 
     geo_status = _geo_status(candidate, request.region, evidence, supported, anchors, other_anchors)
     if geo_status is None:
@@ -320,12 +354,17 @@ def validate_suppliers(
 ) -> list[Supplier]:
     title, content = source_excerpt(source, max_source_chars)
     texts = normalize_whitespace(title), normalize_whitespace(content)
+    # Structural address matching needs a complete final line.
+    if source.content[len(content):len(content) + 1] not in ("", "\n", "\r"):
+        content = content.rpartition("\n")[0]
     # Offer-level evidence can extend a unique quoted product fragment, limited to one offer.
     offer_anchors = [_offer_anchors(candidate, source, texts) for candidate in candidates]
     all_anchors = set().union(*offer_anchors)
     suppliers = []
     for candidate, anchors in zip(candidates, offer_anchors, strict=True):
-        supplier = _validate_candidate(candidate, source, request, texts, anchors, all_anchors - anchors)
+        supplier = _validate_candidate(
+            candidate, source, request, texts, content, anchors, all_anchors - anchors,
+        )
         if supplier is not None:
             suppliers.append(supplier)
     return suppliers

@@ -575,6 +575,111 @@ def test_geo_status_uses_supported_typed_assessments(delivery, expected_status):
     assert supplier.delivery_regions == ("Москва" if delivery else None)
 
 
+def test_u2b_location_is_preserved_with_separate_name_and_address_quotes():
+    address = "г. Санкт-Петербург, ул. Салова, 27 лит Х"
+    product = "Пищевые контейнеры"
+    product_quote = "Пищевые контейнеры для кондитерских изделий"
+    b2b_quote = "Кондитерская упаковка оптом и в розницу"
+    title = f"{b2b_quote} в Санкт-Петербурге | {product_quote}"
+    phone = "+7 (812) 602-98-97"
+    email = "78@u2b.ru"
+    # Контактный блок из supplier_scout_03_spb_diagnostic_2026-12-06.json.
+    source = SourceDocument(
+        id="4a81ee06-0a5f-4919-9416-6d2b50b4c45e",
+        url="https://spb.u2b.ru/catalog/konditerskaya_upakovka",
+        title=title,
+        content="\n\n".join((
+            '[![U2B](/upload/CPremier/9d9/03wx8jxvn5u3me25hxg923082s9vgtct.png "U2B")](/)',
+            "Телефоны",
+            f"[{phone}](tel:+78126029897)",
+            "E-mail",
+            f"[{email}](mailto:{email})",
+            "Адрес",
+            address,
+        )),
+    )
+    item = candidate(
+        source,
+        name="U2B",
+        product=product,
+        location=address,
+        location_matches_region=True,
+        phone=phone,
+        email=email,
+        website="https://spb.u2b.ru",
+        quotes={
+            "name": "U2B",
+            "product": title,
+            "product_match": product_quote,
+            "is_b2b": b2b_quote,
+            "location": address,
+            "location_matches_region": address,
+            "phone": phone,
+            "email": email,
+        },
+    )
+    request = SearchRequest(product=product, region="Санкт-Петербург")
+
+    supplier, = validate_suppliers([item], source, request)
+
+    assert supplier.location == address
+    assert supplier.geo_status is GeoStatus.LOCAL_DELIVERY_UNKNOWN
+
+
+def test_location_from_another_seller_block_is_discarded():
+    address = "г. Санкт-Петербург, ул. Тестовая, 10"
+    source = document(
+        f"Продавец: {SELLER}",
+        OFFER,
+        "",
+        "Продавец: Молочный склад",
+        "Молочный склад: моцарелла оптом.",
+        f"Адрес: {address}",
+    )
+    item = candidate(
+        source,
+        location=address,
+        location_matches_region=True,
+        quotes={
+            "name": SELLER,
+            "location": address,
+            "location_matches_region": address,
+        },
+    )
+    request = SearchRequest(product=REQUEST.product, region="Санкт-Петербург")
+
+    supplier, = validate_suppliers([item], source, request)
+
+    assert supplier.location is None
+    assert supplier.geo_status is GeoStatus.NEEDS_CLARIFICATION
+
+
+def test_catalog_contacts_after_external_seller_logo_are_discarded():
+    address = "г. Санкт-Петербург, ул. Каталожная, 12"
+    source = document(
+        OFFER,
+        "",
+        f"[![{SELLER}](/logos/seller.png)](https://seller.example/)",
+        "Телефон",
+        "+7 (812) 555-01-23",
+        "Адрес",
+        address,
+    )
+    item = candidate(
+        source,
+        location=address,
+        location_matches_region=True,
+        quotes={"name": SELLER, "location": address, "location_matches_region": address},
+    )
+    request = SearchRequest(product=REQUEST.product, region="Санкт-Петербург")
+
+    supplier, = validate_suppliers([item], source, request)
+
+    assert supplier.location is None
+    assert supplier.geo_status is GeoStatus.NEEDS_CLARIFICATION
+    assert all(entry.field not in {"location", "location_matches_region"} for entry in supplier.evidence)
+
+
 def test_delivery_exclusion_for_another_product_does_not_filter_offer():
     other_product = "Чеддер не доставляем в Москву."
     source = document(f"{OFFER} {other_product}")
