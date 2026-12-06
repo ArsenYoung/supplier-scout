@@ -150,3 +150,65 @@ def test_gemini_settings_reject_invalid_limits(gemini_environment, variable, val
         Settings()
 
     assert error.value.errors()[0]["loc"] == (variable.lower(),)
+
+
+@pytest.fixture
+def search_environment(monkeypatch):
+    for variable in (
+        "SEARCH_EXTERNAL_DEADLINE_S", "SEARCH_MAX_DOCUMENTS", "SEARCH_EXTRACTION_CONCURRENCY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    return monkeypatch
+
+
+def test_search_settings_default_to_mvp_limits(search_environment):
+    from app.config import Settings
+
+    limits = {
+        "search_external_deadline_s": 55.0,
+        "search_max_documents": 6,
+        "search_extraction_concurrency": 3,
+    }
+    assert Settings(_env_file=None).model_dump(include=set(limits)) == limits
+
+
+def test_search_settings_accept_lower_limits_from_environment(search_environment):
+    from app.config import Settings
+
+    search_environment.setenv("SEARCH_EXTERNAL_DEADLINE_S", "0.25")
+    search_environment.setenv("SEARCH_MAX_DOCUMENTS", "1")
+    search_environment.setenv("SEARCH_EXTRACTION_CONCURRENCY", "1")
+
+    limits = {
+        "search_external_deadline_s": 0.25,
+        "search_max_documents": 1,
+        "search_extraction_concurrency": 1,
+    }
+    assert Settings(_env_file=None).model_dump(include=set(limits)) == limits
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("SEARCH_EXTERNAL_DEADLINE_S", "0"),
+        ("SEARCH_EXTERNAL_DEADLINE_S", "-1"),
+        ("SEARCH_EXTERNAL_DEADLINE_S", "55.01"),
+        ("SEARCH_EXTERNAL_DEADLINE_S", "inf"),
+        ("SEARCH_EXTERNAL_DEADLINE_S", "nan"),
+        ("SEARCH_MAX_DOCUMENTS", "0"),
+        ("SEARCH_MAX_DOCUMENTS", "7"),
+        ("SEARCH_MAX_DOCUMENTS", "1.5"),
+        ("SEARCH_EXTRACTION_CONCURRENCY", "0"),
+        ("SEARCH_EXTRACTION_CONCURRENCY", "4"),
+        ("SEARCH_EXTRACTION_CONCURRENCY", "1.5"),
+    ],
+)
+def test_search_settings_reject_unusable_or_over_budget_limits(search_environment, variable, value):
+    from app.config import Settings
+
+    search_environment.setenv(variable, value)
+
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=None)
+
+    assert error.value.errors()[0]["loc"] == (variable.lower(),)

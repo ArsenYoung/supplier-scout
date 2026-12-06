@@ -1,7 +1,16 @@
+from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import (
+    AnyHttpUrl,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+)
 
 DEFAULT_MAX_SOURCE_CHARS = 12_000
 
@@ -99,3 +108,29 @@ class Supplier(SupplierDetails):
     sources: dict[str, AnyHttpUrl]
     geo_status: GeoStatus
     contact_available: bool
+
+
+class RecommendedSupplier(Supplier):
+    recommendation: str
+
+
+class SearchWarning(StrEnum):
+    TAVILY_ERROR = "tavily_error"
+    TAVILY_LIMIT = "tavily_limit"
+    GEMINI_ERROR = "gemini_error"
+    GEMINI_LIMIT = "gemini_limit"
+    EXTRACTION_ERROR = "extraction_error"
+    DEADLINE_EXCEEDED = "deadline_exceeded"
+
+
+class SearchResult(BaseModel):
+    status: Literal["success", "partial", "failed"]
+    suppliers: list[RecommendedSupplier]
+    warnings: list[SearchWarning]
+    retrieved_at: AwareDatetime
+    duration_ms: int = Field(ge=0)
+
+    @field_validator("retrieved_at")
+    @classmethod
+    def normalize_retrieved_at(cls, value: datetime) -> datetime:
+        return value.astimezone(timezone.utc)

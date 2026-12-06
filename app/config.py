@@ -19,3 +19,6 @@ class Settings(BaseSettings):
     gemini_timeout_s: float = Field(default=15.0, gt=0, allow_inf_nan=False)
     gemini_max_source_chars: int = Field(default=12_000, gt=0)
     gemini_max_output_tokens: int = Field(default=1800, gt=0)
+    search_external_deadline_s: float = Field(default=55.0, gt=0, le=55, allow_inf_nan=False)
+    search_max_documents: int = Field(default=6, ge=1, le=6)
+    search_extraction_concurrency: int = Field(default=3, ge=1, le=3)

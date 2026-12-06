@@ -127,6 +127,91 @@ def test_commercial_offers_stay_separate_even_for_same_company(other_offer):
     assert first in result and second in result
 
 
+@pytest.mark.parametrize("second_source_id", ["page", "other"], ids=["same-id", "different-id"])
+def test_distinct_batches_on_one_page_stay_separate_with_unknown_commercial_terms(second_source_id):
+    page = "https://catalog.example/offers"
+    phone = "+7 495 123-45-67"
+    first = supplier(
+        "page", source_url=page, phone=phone,
+        quotes={"product": "Сырный двор: моцарелла оптом, партия А."},
+    )
+    second = supplier(
+        second_source_id, source_url=page, phone=phone,
+        quotes={"product": "Сырный двор: моцарелла оптом, партия Б."},
+    )
+
+    result = deduplicate_suppliers([first, second])
+
+    assert len(result) == 2
+    assert first in result and second in result
+    assert deduplicate_suppliers([second, first]) == result
+    assert deduplicate_suppliers(result) == result
+
+
+def test_same_page_duplicates_merge_with_matching_product_quote_sets():
+    page = "https://catalog.example/offers"
+    phone = "+7 495 123-45-67"
+    offer = "Сырный двор: моцарелла оптом, партия А."
+    details = "Партия А: моцарелла для пиццы."
+    first = supplier("a", source_url=page, phone=phone, quotes={"product": offer})
+    second = supplier("b", source_url=page, phone=phone, quotes={"product": details})
+    first.evidence.append(Evidence(source_id="a", field="product", quote=details))
+    spaced_offer = "  Сырный двор:  моцарелла оптом,\tпартия А. "
+    second.evidence.extend([
+        Evidence(source_id="b", field="product", quote=spaced_offer),
+        Evidence(source_id="b", field="product", quote=details),
+    ])
+
+    result = deduplicate_suppliers([first, second])
+
+    merged, = result
+    assert merged.sources == first.sources | second.sources
+    assert deduplicate_suppliers([second, first]) == result
+    assert deduplicate_suppliers(result) == result
+
+
+def test_same_page_records_with_overlapping_product_quote_sets_stay_separate():
+    page = "https://catalog.example/offers"
+    phone = "+7 495 123-45-67"
+    first = supplier("a", source_url=page, phone=phone)
+    second = supplier("b", source_url=page, phone=phone)
+    second.evidence.append(Evidence(
+        source_id="b", field="product", quote="Сырный двор: моцарелла, партия Б.",
+    ))
+
+    assert len(deduplicate_suppliers([first, second])) == 2
+
+
+@pytest.mark.parametrize(
+    "other_quote", [None, "Сырный двор: моцарелла оптом."], ids=["both-empty", "one-empty"],
+)
+def test_shared_page_requires_nonempty_product_quote_sets(other_quote):
+    page = "https://catalog.example/offers"
+    first = supplier(
+        "a", source_url=page, phone="+7 495 123-45-67", quotes={"product": "   "},
+    )
+    second = supplier("b", source_url=page, phone=first.phone, quotes={"product": other_quote})
+
+    assert len(deduplicate_suppliers([first, second])) == 2
+
+
+def test_conflict_between_nonleading_group_members_keeps_whole_group_separate():
+    phone = "+7 495 123-45-67"
+    page = "https://catalog.example/offers"
+    rows = [
+        supplier("a", phone=phone),
+        supplier("b", source_url=page, phone=phone, quotes={"product": "Моцарелла, партия А."}),
+        supplier("c", source_url=page, phone=phone, quotes={"product": "Моцарелла, партия Б."}),
+    ]
+
+    result = deduplicate_suppliers(rows)
+
+    assert len(result) == 3
+    assert all(row in result for row in rows)
+    assert all(deduplicate_suppliers(order) == result for order in permutations(rows))
+    assert deduplicate_suppliers(result) == result
+
+
 def test_chain_without_a_common_identifier_stays_separate_in_every_input_order():
     rows = [
         supplier("a", phone="+7 495 123-45-67"),

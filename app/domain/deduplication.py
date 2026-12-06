@@ -90,7 +90,27 @@ def _components(identifiers: list[set[Identifier]]) -> Iterator[list[int]]:
         yield group
 
 
+def _shared_sources_agree_on_product_quotes(suppliers: Sequence[Supplier]) -> bool:
+    first_quotes_by_url: dict[AnyHttpUrl, set[str]] = {}
+    for supplier in suppliers:
+        quotes_by_url: dict[AnyHttpUrl, set[str]] = {
+            url: set() for url in supplier.sources.values()
+        }
+        for item in _field_evidence(supplier, "product"):
+            url = supplier.sources[item.source_id]
+            quotes_by_url[url].add(normalize_whitespace(item.quote))
+        for url, quotes in quotes_by_url.items():
+            first_quotes = first_quotes_by_url.get(url)
+            if first_quotes is not None and (not quotes or quotes != first_quotes):
+                return False
+            first_quotes_by_url[url] = quotes
+    return True
+
+
 def _merge(suppliers: list[Supplier]) -> Supplier | None:
+    if not _shared_sources_agree_on_product_quotes(suppliers):
+        return None
+
     sources = {}
     for supplier in suppliers:
         for source_id, url in supplier.sources.items():
