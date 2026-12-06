@@ -44,7 +44,7 @@ def _contains(text: str, value: str) -> bool:
     ))
 
 
-def _phone_key(value: str) -> tuple[str, str] | None:
+def phone_key(value: str) -> tuple[str, str] | None:
     if not _PHONE.fullmatch(value):
         return None
     extension = _EXTENSION.search(value)
@@ -54,7 +54,7 @@ def _phone_key(value: str) -> tuple[str, str] | None:
     return digits, extension[1] if extension else ""
 
 
-def _email_key(value: str) -> tuple[str, str] | None:
+def email_key(value: str) -> tuple[str, str] | None:
     if not _EMAIL.fullmatch(value):
         return None
     local, domain = value.rsplit("@", 1)
@@ -70,14 +70,14 @@ def _http_url(value: str) -> AnyHttpUrl | None:
 
 
 _CONTACT_FORMATS = {
-    "phone": (_PHONE, _phone_key),
-    "email": (_EMAIL, _email_key),
+    "phone": (_PHONE, phone_key),
+    "email": (_EMAIL, email_key),
     "website": (_URL, _http_url),
 }
 
 
-def _contact_evidence(
-    field: str, value: str, name: str, evidence: list[Evidence], texts: tuple[str, str],
+def contact_evidence(
+    field: str, value: str, name: str, evidence: list[Evidence], texts: Sequence[str],
 ) -> tuple[list[Evidence], bool]:
     pattern, key = _CONTACT_FORMATS[field]
     expected = key(value.strip())
@@ -286,7 +286,7 @@ def _validate_candidate(
         value = getattr(candidate, field)
         values[field] = None
         if value and evidence[field]:
-            supported[field], contact_page = _contact_evidence(
+            supported[field], contact_page = contact_evidence(
                 field, value, candidate.name, evidence[field], texts,
             )
             if supported[field]:
