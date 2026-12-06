@@ -7,18 +7,21 @@ from datetime import datetime, timedelta, timezone
 from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from app import models
 from app.clients.gemini import GeminiClient, GeminiError
+from app.clients.gemini_rate_limiter import GeminiRateLimiter
 from app.clients.tavily import TavilyClient, TavilyError
 from app.config import Settings
 from app.domain import validation
 from app.models import SearchRequest, SourceDocument
 from app.services.extractor import Extractor
+from app.services.search import SearchService
 
 REQUEST = SearchRequest(product="моцарелла", region="Москва")
 LOCAL_QUERY = "моцарелла оптом поставщики Москва"
@@ -134,6 +137,248 @@ def offer(name, *, email=None, supported=True):
 
 async def empty_extraction(_content):
     return EMPTY_RESPONSE
+
+
+def service_with_gemini_http(http, limiter, documents, *, concurrency=2, **limits):
+    tavily = AsyncMock(spec=TavilyClient)
+    tavily.search.side_effect = lambda query: {LOCAL_QUERY: documents, DELIVERY_QUERY: []}[query]
+    gemini = GeminiClient(http, api_key=SecretStr("test-key"), rate_limiter=limiter)
+    settings = Settings(_env_file=None, search_extraction_concurrency=concurrency, **limits)
+    return SearchService(tavily, gemini, settings=settings)
+
+
+def gemini_response(reply):
+    return httpx.Response(200, json={"candidates": [{
+        "finishReason": "STOP",
+        "content": {"parts": [{"text": reply}]},
+    }]})
+
+
+def test_gemini_minute_limit_survives_sequential_searches():
+    async def scenario():
+        now = 0.0
+        limiter = GeminiRateLimiter(1, clock=lambda: now)
+        content, reply = offer("Янтарь")
+        requests = []
+
+        def handle(request):
+            requests.append(request)
+            return gemini_response(reply)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(http, limiter, [source("ready", content=content)])
+            first = await service.search(REQUEST)
+            second = await service.search(REQUEST)
+            now = 60.0
+            third = await service.search(REQUEST)
+
+        assert [row.name for row in first.suppliers] == ["Янтарь"]
+        assert (first.status, third.status) == ("success", "success")
+        assert len(requests) == 2
+        assert second.suppliers == []
+        assert second.warnings == ["gemini_limit"]
+        assert [row.name for row in third.suppliers] == ["Янтарь"]
+
+    run(scenario())
+
+
+def test_gemini_local_limit_preserves_ready_and_in_flight_results(monkeypatch):
+    async def scenario():
+        ready_content, ready_reply = offer("Янтарь")
+        running_content, running_reply = offer("Рассвет")
+        both_waiting = asyncio.Event()
+        queued_finished = asyncio.Event()
+        release_ready = asyncio.Event()
+        release_running = asyncio.Event()
+        extraction_starts = []
+        http_starts = []
+        http_completed = []
+        waiters = 0
+        limiter = GeminiRateLimiter(2, clock=lambda: 0.0)
+        original_acquire = asyncio.Semaphore.acquire
+        original_extract = Extractor.extract
+
+        async def track_acquire(semaphore):
+            nonlocal waiters
+            if semaphore.locked():
+                waiters += 1
+                if waiters == 2:
+                    asyncio.current_task().add_done_callback(lambda _: queued_finished.set())
+                    both_waiting.set()
+            return await original_acquire(semaphore)
+
+        async def track_extract(self, document, request):
+            extraction_starts.append(document.id)
+            return await original_extract(self, document, request)
+
+        async def handle(request):
+            prompt = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+            content = json.loads(prompt.rsplit("\n\n", 1)[-1])["source"]["content"]
+            http_starts.append(content)
+            if content == ready_content:
+                await release_ready.wait()
+                reply = ready_reply
+            elif content == running_content:
+                await release_running.wait()
+                reply = running_reply
+            else:
+                reply = EMPTY_RESPONSE
+            http_completed.append(content)
+            return gemini_response(reply)
+
+        monkeypatch.setattr(asyncio.Semaphore, "acquire", track_acquire)
+        monkeypatch.setattr(Extractor, "extract", track_extract)
+        documents = [
+            source("ready", content=ready_content), source("running", content=running_content),
+            source("limited"), source("queued"),
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(http, limiter, documents)
+            search = asyncio.create_task(service.search(REQUEST))
+            try:
+                await both_waiting.wait()
+                release_ready.set()
+                await queued_finished.wait()
+                assert ready_content in http_completed
+                assert running_content not in http_completed
+                assert not search.done()
+                release_running.set()
+                result = await search
+            finally:
+                if not search.done():
+                    search.cancel()
+                    await asyncio.gather(search, return_exceptions=True)
+
+        assert {row.name for row in result.suppliers} == {"Янтарь", "Рассвет"}
+        assert ready_content in http_completed and running_content in http_completed
+        assert extraction_starts == ["ready", "running", "limited"]
+        assert http_starts == [ready_content, running_content]
+        assert (result.status, result.warnings) == ("partial", ["gemini_limit"])
+
+    run(scenario())
+
+
+def test_search_preserves_local_limit_warning_when_deadline_cancels_http(
+    monkeypatch, request, tmp_path,
+):
+    if not run_scenario_here(request, tmp_path):
+        return
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        ready_finished = asyncio.Event()
+        running_started = asyncio.Event()
+        limited_finished = asyncio.Event()
+        running_cancelled = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        running_cleaned = asyncio.Event()
+        http_starts = []
+        content, reply = offer("Янтарь")
+        original_generate = GeminiClient.generate_json
+
+        async def generate(self, *, prompt, response_schema):
+            source_content = json.loads(prompt.rsplit("\n\n", 1)[-1])["source"]["content"]
+            if source_content == "limited":
+                await ready_finished.wait()
+                await running_started.wait()
+                asyncio.current_task().add_done_callback(lambda _: limited_finished.set())
+                raise GeminiError("local_rate_limit")
+            return await original_generate(self, prompt=prompt, response_schema=response_schema)
+
+        async def handle(request):
+            prompt = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+            source_content = json.loads(prompt.rsplit("\n\n", 1)[-1])["source"]["content"]
+            http_starts.append(source_content)
+            if source_content == content:
+                asyncio.current_task().add_done_callback(lambda _: ready_finished.set())
+                return gemini_response(reply)
+            assert source_content == "running"
+            running_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                running_cancelled.set()
+                await release_cleanup.wait()
+                running_cleaned.set()
+                raise
+
+        monkeypatch.setattr(GeminiClient, "generate_json", generate)
+        monkeypatch.setattr(loop, "time", lambda: now)
+        documents = [source("ready", content=content), source("running"), source("limited")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(
+                http, None, documents, concurrency=3, search_external_deadline_s=5.0,
+            )
+            search = asyncio.create_task(service.search(REQUEST))
+            try:
+                await wait_for_signal(limited_finished.wait(), "локальный отказ обработан до дедлайна")
+                assert not search.done()
+                assert not running_cancelled.is_set()
+                now += 6.0
+                await wait_for_signal(running_cancelled.wait(), "общий дедлайн отменил активный HTTP")
+                assert not search.done()
+                assert not running_cleaned.is_set()
+                release_cleanup.set()
+                result = await wait_for_signal(search, "поиск завершён после очистки HTTP")
+            finally:
+                release_cleanup.set()
+                if not search.done():
+                    search.cancel()
+                    await asyncio.gather(search, return_exceptions=True)
+
+        assert running_cleaned.is_set()
+        assert sorted(http_starts) == sorted([content, "running"])
+        assert [row.name for row in result.suppliers] == ["Янтарь"]
+        assert (result.status, result.warnings) == ("partial", ["gemini_limit", "deadline_exceeded"])
+
+    asyncio.run(scenario())
+
+
+def test_search_cancellation_while_waiting_for_semaphore_spends_no_extra_permission(monkeypatch):
+    async def scenario():
+        request_started = asyncio.Event()
+        waiter_blocked = asyncio.Event()
+        active_request_cancelled = asyncio.Event()
+        requests = []
+        limiter = Mock(wraps=GeminiRateLimiter(2, clock=lambda: 0.0))
+        original_acquire = asyncio.Semaphore.acquire
+
+        async def track_acquire(semaphore):
+            if semaphore.locked():
+                waiter_blocked.set()
+            return await original_acquire(semaphore)
+
+        async def handle(request):
+            requests.append(request)
+            request_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                active_request_cancelled.set()
+
+        monkeypatch.setattr(asyncio.Semaphore, "acquire", track_acquire)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(
+                http, limiter, [source("active"), source("queued")], concurrency=1,
+            )
+            search = asyncio.create_task(service.search(REQUEST))
+            try:
+                await request_started.wait()
+                await waiter_blocked.wait()
+                search.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await search
+            finally:
+                if not search.done():
+                    search.cancel()
+                    await asyncio.gather(search, return_exceptions=True)
+
+        assert active_request_cancelled.is_set()
+        assert len(requests) == 1
+        limiter.try_acquire.assert_called_once_with()
+
+    run(scenario())
 
 
 def test_search_result_serializes_utc_timestamp_status_and_warnings():

@@ -1,6 +1,25 @@
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from app.config import Settings
+
+
+def test_gemini_requests_per_minute_defaults_to_twelve(monkeypatch):
+    monkeypatch.delenv("GEMINI_REQUESTS_PER_MINUTE", raising=False)
+    assert Settings(_env_file=None).model_dump().get("gemini_requests_per_minute") == 12
+
+
+def test_gemini_requests_per_minute_reads_environment(monkeypatch):
+    monkeypatch.setenv("GEMINI_REQUESTS_PER_MINUTE", "4")
+    assert Settings(_env_file=None).model_dump().get("gemini_requests_per_minute") == 4
+
+
+@pytest.mark.parametrize("invalid", ["0", "-1", "1.5", "true"])
+def test_invalid_gemini_requests_per_minute_is_rejected(monkeypatch, invalid):
+    monkeypatch.setenv("GEMINI_REQUESTS_PER_MINUTE", invalid)
+    with pytest.raises(ValidationError, match="gemini_requests_per_minute"):
+        Settings(_env_file=None)
+
 
 def test_log_level_defaults_to_info(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)

@@ -2,12 +2,14 @@ import asyncio
 import json
 import time
 import traceback
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
 from app.clients.gemini import GeminiClient, GeminiError
+from app.clients.gemini_rate_limiter import GeminiRateLimiter
 
 API_KEY = "gemini-test-key"
 PROMPT = "Извлеки кандидатов"
@@ -201,3 +203,116 @@ def test_gemini_propagates_external_cancellation():
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(generate(handle))
+
+
+def assert_local_limit(error):
+    assert (error.kind, error.status_code) == ("local_rate_limit", None)
+
+
+def test_successful_gemini_request_acquires_permission_before_http():
+    limiter = Mock(spec=GeminiRateLimiter)
+    limiter.try_acquire.return_value = True
+
+    def handle(_request):
+        limiter.try_acquire.assert_called_once_with()
+        return httpx.Response(200, json={"candidates": [{
+            "finishReason": "STOP",
+            "content": {"parts": [{"text": '{"suppliers":[]}'}]},
+        }]})
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GeminiClient(http, api_key=SecretStr(API_KEY), rate_limiter=limiter)
+            return await client.generate_json(prompt=PROMPT, response_schema=SCHEMA)
+
+    assert asyncio.run(scenario()) == '{"suppliers":[]}'
+    limiter.try_acquire.assert_called_once_with()
+
+
+def test_local_gemini_limit_does_not_reach_http():
+    requests = []
+    limiter = Mock(spec=GeminiRateLimiter)
+    limiter.try_acquire.return_value = False
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(429)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GeminiClient(http, api_key=SecretStr(API_KEY), rate_limiter=limiter)
+            with pytest.raises(GeminiError) as error:
+                await client.generate_json(prompt=PROMPT, response_schema=SCHEMA)
+        assert requests == []
+        limiter.try_acquire.assert_called_once_with()
+        assert_local_limit(error.value)
+
+    asyncio.run(scenario())
+
+
+def test_invalid_request_is_prepared_before_gemini_permission():
+    limiter = Mock(spec=GeminiRateLimiter)
+    limiter.try_acquire.return_value = False
+
+    def handle(_request):
+        pytest.fail("Invalid request reached HTTP")
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GeminiClient(http, api_key=SecretStr(API_KEY), rate_limiter=limiter)
+            with pytest.raises(GeminiError) as error:
+                await client.generate_json(prompt=PROMPT + "\ud800", response_schema=SCHEMA)
+        assert error.value.kind == "invalid_request"
+        limiter.try_acquire.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("status", "kind"), [(429, "rate_limit"), (503, "http"), (None, "timeout")])
+def test_failed_http_attempt_spends_gemini_permission(status, kind):
+    limiter = GeminiRateLimiter(1, clock=lambda: 0.0)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if status is None:
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return httpx.Response(status)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GeminiClient(http, api_key=SecretStr(API_KEY), rate_limiter=limiter)
+            with pytest.raises(GeminiError) as first:
+                await client.generate_json(prompt=PROMPT, response_schema=SCHEMA)
+            assert (first.value.kind, first.value.status_code) == (kind, status)
+
+            with pytest.raises(GeminiError) as second:
+                await client.generate_json(prompt=PROMPT, response_schema=SCHEMA)
+        assert len(requests) == 1
+        assert_local_limit(second.value)
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_http_attempt_spends_gemini_permission():
+    limiter = GeminiRateLimiter(1, clock=lambda: 0.0)
+    requests = []
+
+    async def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        return httpx.Response(503)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = GeminiClient(http, api_key=SecretStr(API_KEY), rate_limiter=limiter)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(client.generate_json(prompt=PROMPT, response_schema=SCHEMA))
+            with pytest.raises(GeminiError) as error:
+                await client.generate_json(prompt=PROMPT, response_schema=SCHEMA)
+        assert len(requests) == 1
+        assert_local_limit(error.value)
+
+    asyncio.run(scenario())

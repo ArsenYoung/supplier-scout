@@ -135,7 +135,7 @@ class SearchService:
                 try:
                     return await self._extractor.extract(source, request)
                 except GeminiError as error:
-                    if error.kind == "rate_limit":
+                    if error.kind in {"rate_limit", "local_rate_limit"}:
                         stop_extraction = True
                         return SearchWarning.GEMINI_LIMIT
                     return SearchWarning.GEMINI_ERROR

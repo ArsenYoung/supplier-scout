@@ -4,6 +4,8 @@ from typing import Any
 import httpx
 from pydantic import SecretStr
 
+from app.clients.gemini_rate_limiter import GeminiRateLimiter
+
 _GENERATE_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     "gemini-3.5-flash-lite:generateContent"
@@ -26,18 +28,21 @@ class GeminiClient:
         api_key: SecretStr,
         timeout_s: float = 15.0,
         max_output_tokens: int = 1800,
+        rate_limiter: GeminiRateLimiter | None = None,
     ) -> None:
         self._http = http
         self._api_key = api_key
         self._timeout_s = timeout_s
         self._max_output_tokens = max_output_tokens
+        self._rate_limiter = rate_limiter
 
     async def generate_json(self, *, prompt: str, response_schema: dict[str, Any]) -> str:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._timeout_s
         try:
             async with asyncio.timeout_at(deadline):
-                response = await self._http.post(
+                request = self._http.build_request(
+                    "POST",
                     _GENERATE_URL,
                     headers={"x-goog-api-key": self._api_key.get_secret_value()},
                     json={
@@ -49,8 +54,12 @@ class GeminiClient:
                         },
                     },
                     timeout=self._timeout_s,
-                    follow_redirects=False,
                 )
+                if loop.time() >= deadline:
+                    raise TimeoutError
+                if self._rate_limiter is not None and not self._rate_limiter.try_acquire():
+                    raise GeminiError("local_rate_limit")
+                response = await self._http.send(request, follow_redirects=False)
                 text = self._parse_response(response)
                 if loop.time() >= deadline:
                     raise TimeoutError
