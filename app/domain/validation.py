@@ -201,6 +201,39 @@ def _delivery_mentions(quote: str, territory: str) -> bool:
     )
 
 
+def _title_delivery_mentions(quote: str, territory: str, offer: str, product: str) -> bool:
+    quote = normalize_whitespace(quote)
+    quote_start = offer.find(quote)
+    if not quote or quote_start < 0:
+        return False
+
+    city = normalize_whitespace(territory)
+    if not city:
+        return False
+    # Match common prepositional forms without loosening the city boundary.
+    ending = city[-1].casefold()
+    suffixes = {"а": "е", "я": "е", "ь": "[еи]", "й": "е"}
+    forms = [re.escape(city)]
+    if ending in suffixes:
+        forms.append(re.escape(city[:-1]) + suffixes[ending])
+    elif ending in "бвгджзклмнпрстфхцчшщ":
+        forms.append(re.escape(city) + "е")
+    # Match the complete offer so text outside the quote cannot qualify delivery.
+    product = re.escape(normalize_whitespace(product))
+    match = re.fullmatch(
+        rf"{product} оптом (?P<delivery>в (?:{'|'.join(forms)}) с доставкой)"
+        r"(?:(?: | *[,–—-] *)(?:и )?по (?:лучшим |выгодным |низким |оптовым |доступным )?ценам)?"
+        r" *[.!]?",
+        offer,
+        re.IGNORECASE,
+    )
+    return (
+        match is not None
+        and quote_start <= match.start("delivery")
+        and match.end("delivery") <= quote_start + len(quote)
+    )
+
+
 def _location_blocks(content: str, name: str, address: str) -> list[str]:
     lines = "\n".join(normalize_whitespace(line) for line in content.splitlines() if line.strip())
     blocks = []
@@ -223,12 +256,27 @@ def _geo_status(
     supported: dict[str, list[Evidence]],
     anchors: set[str],
     other_anchors: set[str],
+    title: str,
 ) -> GeoStatus | None:
+    offer, _, seller = title.rpartition(" | ")
+    # A seller byline scopes the product title to one supplier.
+    title_offer = (
+        offer
+        if seller.casefold() == normalize_whitespace(candidate.name).casefold()
+        and not any(anchor in title for anchor in other_anchors)
+        else ""
+    )
     if candidate.delivery_regions:
-        supported["delivery_regions"] = [
+        delivery_regions = [
             item for item in _offer_evidence(evidence["delivery_regions"], anchors, other_anchors)
             if _delivery_mentions(item.quote, candidate.delivery_regions)
         ]
+        delivery_regions.extend(
+            item for item in evidence["delivery_regions"]
+            if item not in delivery_regions
+            and _title_delivery_mentions(item.quote, candidate.delivery_regions, title_offer, candidate.product)
+        )
+        supported["delivery_regions"] = delivery_regions
 
     if candidate.delivery_to_target is not None:
         territories = (region,)
@@ -242,6 +290,12 @@ def _geo_status(
             item for item in _offer_evidence(evidence["delivery_to_target"], anchors, other_anchors)
             if any(_delivery_mentions(item.quote, territory) for territory in territories)
         ]
+        if candidate.delivery_to_target == "confirmed":
+            delivery.extend(
+                item for item in evidence["delivery_to_target"]
+                if item not in delivery
+                and _title_delivery_mentions(item.quote, region, title_offer, candidate.product)
+            )
         if not delivery:
             supported.pop("location_matches_region", None)
             return GeoStatus.NEEDS_CLARIFICATION
@@ -307,7 +361,9 @@ def _validate_candidate(
                 )
             ]
 
-    geo_status = _geo_status(candidate, request.region, evidence, supported, anchors, other_anchors)
+    geo_status = _geo_status(
+        candidate, request.region, evidence, supported, anchors, other_anchors, texts[0],
+    )
     if geo_status is None:
         return None
 

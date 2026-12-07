@@ -240,6 +240,131 @@ def test_other_seller_evidence_is_removed_even_if_only_one_candidate_was_extract
     assert all(entry.quote != foreign for entry in supplier.evidence)
 
 
+def test_zilantia_title_confirms_delivery_with_location_unknown():
+    title = "Филе куриной грудки оптом в Казани с доставкой и по лучшим ценам | Зилантия"
+    product = "Филе куриной грудки"
+    delivery = "в Казани с доставкой"
+    content = (
+        "О нас Клиентам Документы Отзывы Как стать клиентом Продукция Весь каталог "
+        "Мясо Птица Яйцо Рыба Морепродукты Овощи, грибы Ягоды Масло, майонез Десерты "
+        "Поставщикам Контакты Телефон: +7 906 115-31-41 Позвонить Заказать "
+        "Овощи, грибы Ягоды Рыба Морепродукты Мясо Птица Яйцо Масло, майонез Десерты "
+        "Говядина Свинина Баранина Конина Курица Индейка Утка Филе куриной грудки р. р. "
+        "Добавить в заявку Филе грудки - это белое мясо куриной грудки без костей и кожи."
+    )
+    source = SourceDocument(id="zilantia", url="https://zilantia.ru/page72734327.html", title=title, content=content)
+    item = candidate(
+        source,
+        name="Зилантия",
+        product=product,
+        delivery_regions="Казань",
+        delivery_to_target="confirmed",
+        quotes={
+            "name": title,
+            "product": product,
+            "product_match": product,
+            "is_b2b": "оптом",
+            "delivery_regions": delivery,
+            "delivery_to_target": delivery,
+        },
+    )
+
+    supplier, = validate_suppliers([item], source, SearchRequest(product="куриное филе", region="Казань"))
+
+    assert supplier.location is None
+    assert supplier.delivery_regions == "Казань"
+    assert supplier.geo_status == GeoStatus.DELIVERY_CONFIRMED
+    assert any(entry.field == "delivery_to_target" and entry.quote == delivery for entry in supplier.evidence)
+
+
+def test_title_with_delivery_only_to_another_city_discards_delivery_evidence():
+    title = "Филе оптом в Казани с доставкой только по Самаре | Поставщик"
+    offer = "Поставщик: филе оптом."
+    delivery_quote = "в Казани с доставкой"
+    source = document(offer, title=title)
+    item = candidate(
+        source,
+        offer=offer,
+        name="Поставщик",
+        product="филе",
+        delivery_regions="Казань",
+        delivery_to_target="confirmed",
+        quotes=dict.fromkeys(("delivery_regions", "delivery_to_target"), delivery_quote),
+    )
+    request = SearchRequest(product="филе", region="Казань")
+
+    supplier, = validate_suppliers([item], source, request)
+
+    assert supplier.delivery_regions is None
+    assert supplier.geo_status == "needs_clarification"
+    assert all(entry.field not in {"delivery_regions", "delivery_to_target"} for entry in supplier.evidence)
+
+
+def test_title_restriction_before_offer_discards_delivery_evidence():
+    title = (
+        "Доставка только по Самаре. "
+        "Филе оптом в Казани с доставкой и по лучшим ценам | Поставщик"
+    )
+    offer = "Поставщик: филе оптом."
+    delivery_quote = "в Казани с доставкой"
+    source = document(offer, title=title)
+    item = candidate(
+        source,
+        offer=offer,
+        name="Поставщик",
+        product="филе",
+        delivery_regions="Казань",
+        delivery_to_target="confirmed",
+        quotes=dict.fromkeys(("delivery_regions", "delivery_to_target"), delivery_quote),
+    )
+    request = SearchRequest(product="филе", region="Казань")
+
+    supplier, = validate_suppliers([item], source, request)
+
+    assert supplier.delivery_regions is None
+    assert supplier.geo_status == "needs_clarification"
+    assert all(entry.field not in {"delivery_regions", "delivery_to_target"} for entry in supplier.evidence)
+
+
+def test_italian_catalog_general_delivery_phrase_does_not_confirm_any_seller():
+    title = "Филе куриной грудки оптом в Казани с доставкой | Каталог поставщиков из Италии"
+    offer1 = "Изделия из мяса птицы: филе грудки. MESMER SrL (Италия)"
+    offer2 = "Готовые кулинарные изделия: Филе куриное по провансальски. Selva GmbH/Srl (Италия)"
+    offer3 = "Куриная грудка (филе) запеченная. G. Bellentani 1821 S.p.A. (Италия)"
+    delivery = "в Казани с доставкой"
+    source = document(offer1, offer2, offer3, delivery, title=title)
+    sellers = (
+        ("MESMER SrL", "филе грудки", offer1),
+        ("Selva GmbH/Srl", "Филе куриное по провансальски", offer2),
+        ("G. Bellentani 1821 S.p.A.", "Куриная грудка (филе) запеченная", offer3),
+    )
+    items = [
+        candidate(
+            source,
+            name=name,
+            product=product,
+            delivery_regions="Казань",
+            delivery_to_target="confirmed",
+            quotes={
+                "name": name,
+                "product": offer,
+                "product_match": offer,
+                "is_b2b": offer,
+                "delivery_regions": delivery,
+                "delivery_to_target": delivery,
+            },
+        )
+        for name, product, offer in sellers
+    ]
+
+    suppliers = validate_suppliers(items, source, SearchRequest(product="куриное филе", region="Казань"))
+
+    assert len(suppliers) == 3
+    assert all(supplier.delivery_regions is None for supplier in suppliers)
+    assert all(supplier.geo_status == GeoStatus.NEEDS_CLARIFICATION for supplier in suppliers)
+    assert all(not any(entry.field in {"delivery_regions", "delivery_to_target"} for entry in supplier.evidence) for supplier in suppliers)
+
+
 def test_company_title_does_not_override_explicit_foreign_contact():
     phone = "+7 495 123-45-67"
     foreign = f"Молочный склад: телефон {phone}."
