@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = [
     "fastapi",
     "httpx",
+    "jinja2>=3.1,<4",
     "pydantic>=2,<3",
     "pydantic-settings>=2,<3",
     "uvicorn",
@@ -19,6 +20,9 @@ test = ["pytest"]
 
 [tool.setuptools.packages.find]
 include = ["app", "app.*"]
+
+[tool.setuptools.package-data]
+app = ["templates/*.html", "static/css/*", "static/js/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
