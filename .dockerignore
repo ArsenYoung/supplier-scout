@@ -1,0 +1,16 @@
+*
+!Dockerfile
+!pyproject.toml
+!app/**/*.py
+!app/templates/*.html
+!app/static/css/*.css
+!app/static/css/bootstrap-LICENSE.txt
+!app/static/js/*.js
+
+**/.env*
+**/.venv
+**/__pycache__
+**/secrets
+**/credentials*
+**/*.key
+**/*.pem

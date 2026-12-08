@@ -18,6 +18,7 @@ htmlcov/
 
 # Research and experiments
 /experiments/
+/evaluation/
 /TZ.pdf
 /tavily*.json
 /board.excalidraw
