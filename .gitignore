@@ -22,4 +22,6 @@ htmlcov/
 /TZ.pdf
 /tavily*.json
 /board.excalidraw
+/supplier_scout.egg-info/
+/logs/
 EOF
