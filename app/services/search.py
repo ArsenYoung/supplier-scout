@@ -1,8 +1,11 @@
 import asyncio
+import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 from functools import partial
 from itertools import zip_longest
+from time import perf_counter
 
 from pydantic import AnyHttpUrl
 
@@ -11,7 +14,7 @@ from app.clients.tavily import TavilyClient, TavilyError
 from app.config import Settings
 from app.domain.deduplication import deduplicate_suppliers
 from app.domain.ranking import build_recommendation, rank_suppliers
-from app.domain.validation import validate_suppliers
+from app.domain.validation import validate_suppliers_with_rejections
 from app.models import (
     RecommendedSupplier,
     SearchRequest,
@@ -21,7 +24,15 @@ from app.models import (
     Supplier,
     SupplierCandidate,
 )
+from app.observability import count_http_attempts, duration_ms, log_event
 from app.services.extractor import ExtractionError, Extractor
+
+
+logger = logging.getLogger(__name__)
+
+
+def _log_stage(stage: str, started: float, **counts: object) -> None:
+    log_event(logger, "search.stage_finished", stage=stage, duration_ms=duration_ms(started), **counts)
 
 
 async def _collect_before_deadline[T](
@@ -114,12 +125,20 @@ class SearchService:
             f"{request.product} оптом поставщики {request.region}",
             f"{request.product} оптом поставщики доставка {request.region}",
         )
-        branches = await _collect_before_deadline(
-            [partial(self._find_sources, query) for query in queries], deadline,
-        )
+        stage_started = perf_counter()
+        with count_http_attempts() as tavily_attempts:
+            branches = await _collect_before_deadline(
+                [partial(self._find_sources, query) for query in queries], deadline,
+            )
+        source_branches = [branch for branch in branches if isinstance(branch, list)]
         documents = _select_documents(
-            [branch if isinstance(branch, list) else [] for branch in branches],
-            self._max_documents,
+            [branch if isinstance(branch, list) else [] for branch in branches], self._max_documents,
+        )
+        _log_stage(
+            "sources", stage_started,
+            sources_returned=sum(map(len, source_branches)),
+            sources_unique=len({source.url for branch in source_branches for source in branch}),
+            sources_selected=len(documents), http_attempts=tavily_attempts.count,
         )
 
         semaphore = asyncio.Semaphore(self._extraction_concurrency)
@@ -142,27 +161,52 @@ class SearchService:
                 except ExtractionError:
                     return SearchWarning.EXTRACTION_ERROR
 
-        extractions = await _collect_before_deadline(
-            [partial(extract, source) for source in documents], deadline,
+        stage_started = perf_counter()
+        with count_http_attempts() as gemini_attempts:
+            extractions = await _collect_before_deadline(
+                [partial(extract, source) for source in documents], deadline,
+            )
+        extracted = [
+            (source, result) for source, result in zip(documents, extractions, strict=True)
+            if isinstance(result, list)
+        ]
+        _log_stage(
+            "extraction", stage_started, sources_processed=len(extracted),
+            candidates=sum(len(result) for _, result in extracted),
+            http_attempts=gemini_attempts.count,
         )
         seen_warnings = {
             result for result in (*branches, *extractions) if isinstance(result, SearchWarning)
         }
-        processed = any(isinstance(branch, list) and not branch for branch in branches)
+        processed = bool(extracted) or any(isinstance(branch, list) and not branch for branch in branches)
+
+        stage_started = perf_counter()
         validated: list[Supplier] = []
-        for source, result in zip(documents, extractions, strict=True):
-            if not isinstance(result, list):
-                continue
-            validated.extend(
-                validate_suppliers(
-                    result, source, request, max_source_chars=self._max_source_chars,
-                )
+        rejections: Counter[str] = Counter()
+        for source, candidates in extracted:
+            accepted, rejected = validate_suppliers_with_rejections(
+                candidates, source, request, max_source_chars=self._max_source_chars,
             )
-            processed = True
+            validated.extend(accepted)
+            rejections.update(rejected)
+        _log_stage(
+            "validation", stage_started, accepted=len(validated), rejected=rejections.total(),
+            rejection_reasons=dict(rejections),
+        )
+
+        stage_started = perf_counter()
+        deduplicated = deduplicate_suppliers(validated)
+        _log_stage(
+            "deduplication", stage_started, suppliers_before=len(validated),
+            suppliers_after=len(deduplicated),
+        )
+
+        stage_started = perf_counter()
         suppliers = [
             RecommendedSupplier(**supplier.model_dump(), recommendation=build_recommendation(supplier))
-            for supplier in rank_suppliers(deduplicate_suppliers(validated))
+            for supplier in rank_suppliers(deduplicated)
         ]
+        _log_stage("ranking", stage_started, supplier_count=len(suppliers))
         status = "success"
         if seen_warnings:
             status = "partial" if processed else "failed"

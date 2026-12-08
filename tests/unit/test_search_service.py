@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -410,7 +411,8 @@ def test_search_result_rejects_invalid_fields(invalid, location):
     assert error.value.errors()[0]["loc"] == location
 
 
-def test_search_applies_existing_validation_deduplication_ranking_and_recommendations():
+def test_search_applies_existing_validation_deduplication_ranking_and_recommendations(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     preferred, preferred_reply = offer("Янтарь", email="sales@amber.test")
     less_contactable, less_contactable_reply = offer("Агро")
     rejected, rejected_reply = offer("Витрина", supported=False)
@@ -418,11 +420,13 @@ def test_search_applies_existing_validation_deduplication_ranking_and_recommenda
                rejected: rejected_reply}
 
     async def generate(content):
-        return replies[content]
+        return replies.get(content, EMPTY_RESPONSE)
 
+    agro = source("agro", content=less_contactable)
+    amber = source("amber-1", content=preferred)
     service, tavily, gemini = make_service(
-        [source("agro", content=less_contactable), source("amber-2", content=preferred)],
-        [source("amber-1", content=preferred), source("shop", content=rejected)],
+        [agro, source("amber-2", content=preferred), agro, source("empty-local"), source("tail-local")],
+        [amber, source("shop", content=rejected), amber, source("empty-delivery"), source("tail-delivery")],
         generate,
     )
     result = run(service.search(REQUEST))
@@ -441,7 +445,21 @@ def test_search_applies_existing_validation_deduplication_ranking_and_recommenda
     assert "Уточните цену." in preferred_row.recommendation
     assert "найти способ связи" in other_row.recommendation
     assert tavily.search.await_count == 2
-    assert gemini.generate_json.await_count == 4
+    assert gemini.generate_json.await_count == 6
+
+    stages = [record for record in caplog.records
+              if getattr(record, "event", None) == "search.stage_finished"]
+    assert [record.stage for record in stages] == [
+        "sources", "extraction", "validation", "deduplication", "ranking",
+    ]
+    sources, extraction, validation_stage, deduplication, ranking = stages
+    assert (sources.sources_returned, sources.sources_unique, sources.sources_selected) == (10, 8, 6)
+    assert (extraction.sources_processed, extraction.candidates) == (6, 4)
+    assert (validation_stage.accepted, validation_stage.rejected) == (3, 1)
+    assert validation_stage.rejection_reasons == {"missing_required_evidence": 1}
+    assert (deduplication.suppliers_before, deduplication.suppliers_after) == (3, 2)
+    assert ranking.supplier_count == 2
+    assert all(record.duration_ms >= 0 for record in stages)
 
 
 def test_search_uses_configured_excerpt_for_both_extraction_and_validation():
@@ -739,7 +757,8 @@ def test_tavily_deadline_cancels_and_drains_pending_branch(completed_branch_is_e
     run(scenario())
 
 
-def test_extraction_deadline_preserves_ready_suppliers_and_drains_running_and_waiting_tasks():
+def test_extraction_deadline_preserves_ready_suppliers_and_drains_running_and_waiting_tasks(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     async def scenario():
         baseline_tasks = asyncio.all_tasks()
         content, reply = offer("Янтарь")
@@ -771,6 +790,11 @@ def test_extraction_deadline_preserves_ready_suppliers_and_drains_running_and_wa
         assert (result.status, result.warnings) == ("partial", ["deadline_exceeded"])
 
     run(scenario())
+    records = [record for record in caplog.records
+               if getattr(record, "event", None) == "search.stage_finished"
+               and record.stage == "extraction"]
+    assert len(records) == 1, "Expected extraction metrics even after deadline"
+    assert (records[0].sources_processed, records[0].candidates) == (1, 1)
 
 
 def test_extraction_deadline_without_successfully_processed_sources_fails():
@@ -956,7 +980,7 @@ def test_result_and_warning_order_are_independent_of_completion_order(monkeypatc
         tavily_starts = []
         extraction_starts = []
         validated = []
-        original_validate = validation.validate_suppliers
+        original_validate = validation.validate_suppliers_with_rejections
 
         def track_validation(candidates, document, request, **limits):
             validated.append(document.id)
@@ -996,9 +1020,7 @@ def test_result_and_warning_order_are_independent_of_completion_order(monkeypatc
         service, _, _ = make_service(local, delivery, generate)
         search_module = import_module("app.services.search")
         with monkeypatch.context() as patch:
-            patch.setattr(validation, "validate_suppliers", track_validation)
-            if getattr(search_module, "validate_suppliers", None) is original_validate:
-                patch.setattr(search_module, "validate_suppliers", track_validation)
+            patch.setattr(search_module, "validate_suppliers_with_rejections", track_validation)
             task = asyncio.create_task(service.search(REQUEST))
             try:
                 await wait_for_signal(all_tavily_started.wait(), "обе ветки Tavily начались")
@@ -1018,3 +1040,42 @@ def test_result_and_warning_order_are_independent_of_completion_order(monkeypatc
         return result.model_dump(mode="json", exclude={"retrieved_at", "duration_ms"})
 
     assert asyncio.run(scenario(reverse=False)) == asyncio.run(scenario(reverse=True))
+
+
+def test_extraction_counts_only_actual_gemini_http_attempts(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app")
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return gemini_response(EMPTY_RESPONSE)
+
+    async def scenario():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            original = http.build_request
+
+            def build_request(*args, **kwargs):
+                part, = kwargs["json"]["contents"][0]["parts"]
+                if "invalid-document" in part["text"]:
+                    part["text"] += chr(0xD800)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(http, "build_request", build_request)
+            service = service_with_gemini_http(
+                http, GeminiRateLimiter(1),
+                [source("invalid-document"), source("valid-document"), source("limited-document")],
+                concurrency=1,
+            )
+            return await service.search(REQUEST)
+
+    result = run(scenario())
+    assert result.status == "partial"
+    assert set(result.warnings) == {"gemini_error", "gemini_limit"}
+    assert len(requests) == 1
+    providers = [r for r in caplog.records if getattr(r, "event", None) == "provider.finished"]
+    assert [(getattr(r, "error_kind", None), r.http_attempted) for r in providers] == [
+        ("invalid_request", False), (None, True), ("local_rate_limit", False),
+    ]
+    stage, = [r for r in caplog.records if getattr(r, "event", None) == "search.stage_finished"
+              and r.stage == "extraction"]
+    assert stage.http_attempts == len(requests) == 1

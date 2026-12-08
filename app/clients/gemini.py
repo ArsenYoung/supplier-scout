@@ -1,10 +1,14 @@
 import asyncio
+import logging
 from typing import Any
 
 import httpx
 from pydantic import SecretStr
 
 from app.clients.gemini_rate_limiter import GeminiRateLimiter
+from app.observability import observe_provider
+
+logger = logging.getLogger(__name__)
 
 _GENERATE_URL = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
@@ -37,41 +41,44 @@ class GeminiClient:
         self._rate_limiter = rate_limiter
 
     async def generate_json(self, *, prompt: str, response_schema: dict[str, Any]) -> str:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout_s
-        try:
-            async with asyncio.timeout_at(deadline):
-                request = self._http.build_request(
-                    "POST",
-                    _GENERATE_URL,
-                    headers={"x-goog-api-key": self._api_key.get_secret_value()},
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {
-                            "responseMimeType": "application/json",
-                            "responseJsonSchema": response_schema,
-                            "maxOutputTokens": self._max_output_tokens,
+        with observe_provider(logger, "gemini", GeminiError) as call:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._timeout_s
+            try:
+                async with asyncio.timeout_at(deadline):
+                    request = self._http.build_request(
+                        "POST",
+                        _GENERATE_URL,
+                        headers={"x-goog-api-key": self._api_key.get_secret_value()},
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {
+                                "responseMimeType": "application/json",
+                                "responseJsonSchema": response_schema,
+                                "maxOutputTokens": self._max_output_tokens,
+                            },
                         },
-                    },
-                    timeout=self._timeout_s,
-                )
-                if loop.time() >= deadline:
-                    raise TimeoutError
-                if self._rate_limiter is not None and not self._rate_limiter.try_acquire():
-                    raise GeminiError("local_rate_limit")
-                response = await self._http.send(request, follow_redirects=False)
-                text = self._parse_response(response)
-                if loop.time() >= deadline:
-                    raise TimeoutError
-                return text
-        except (TimeoutError, httpx.TimeoutException):
-            kind = "timeout"
-        except httpx.RequestError:
-            kind = "network"
-        except UnicodeEncodeError:
-            kind = "invalid_request"
+                        timeout=self._timeout_s,
+                    )
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    if self._rate_limiter is not None and not self._rate_limiter.try_acquire():
+                        raise GeminiError("local_rate_limit")
+                    call.start_http_attempt()
+                    response = await self._http.send(request, follow_redirects=False)
+                    call.http_status = response.status_code
+                    text = self._parse_response(response)
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    return text
+            except (TimeoutError, httpx.TimeoutException):
+                kind = "timeout"
+            except httpx.RequestError:
+                kind = "network"
+            except UnicodeEncodeError:
+                kind = "invalid_request"
 
-        raise GeminiError(kind)
+            raise GeminiError(kind)
 
     @staticmethod
     def _parse_response(response: httpx.Response) -> str:

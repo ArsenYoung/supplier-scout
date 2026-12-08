@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import time
 import traceback
 from unittest.mock import Mock
@@ -23,6 +24,17 @@ async def generate(handler, *, timeout_s=15.0, prompt=PROMPT):
     ) as http:
         client = GeminiClient(http, api_key=SecretStr(API_KEY), timeout_s=timeout_s)
         return await client.generate_json(prompt=prompt, response_schema=SCHEMA)
+
+
+def assert_gemini_log(caplog, outcome, *, attempted=True, http_status=None, error_kind=None):
+    records = [record for record in caplog.records
+               if getattr(record, "event", None) == "provider.finished"]
+    assert len(records) == 1, "Expected one Gemini completion event"
+    record = records[0]
+    assert (record.provider, record.outcome, record.http_attempted) == ("gemini", outcome, attempted)
+    assert getattr(record, "http_status", None) == http_status
+    assert getattr(record, "error_kind", None) == error_kind
+    assert record.duration_ms >= 0
 
 
 def test_gemini_sends_one_structured_request_and_combines_answer_parts():
@@ -61,6 +73,7 @@ def test_gemini_sends_one_structured_request_and_combines_answer_parts():
     (429, "rate_limit"), (503, "http"),
 ])
 def test_gemini_classifies_http_failure_without_retry_redirect_or_leak(status, kind, caplog):
+    caplog.set_level(logging.INFO, logger="app")
     requests = []
     private_body = f"private response {API_KEY}"
 
@@ -80,6 +93,7 @@ def test_gemini_classifies_http_failure_without_retry_redirect_or_leak(status, k
     assert private_body not in diagnostics
     assert API_KEY not in diagnostics
     assert PROMPT not in diagnostics
+    assert_gemini_log(caplog, "error", http_status=status, error_kind=kind)
 
 
 @pytest.mark.parametrize(("error_type", "kind"), [
@@ -101,6 +115,7 @@ def test_gemini_classifies_transport_failure_without_retry_or_leak(error_type, k
 
 
 def test_gemini_rejects_invalid_unicode_before_transport_without_leaking_input(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     source_text = "Конфиденциальный текст источника"
     prompt = f"{PROMPT}\n{source_text}\ud800"
     requests = []
@@ -120,6 +135,8 @@ def test_gemini_rejects_invalid_unicode_before_transport_without_leaking_input(c
     diagnostics = "".join(traceback.format_exception(error.value)) + caplog.text
     for private in (source_text, PROMPT, API_KEY, "UnicodeEncodeError"):
         assert private not in diagnostics
+
+    assert_gemini_log(caplog, "error", attempted=False, error_kind="invalid_request")
 
 
 @pytest.mark.parametrize("body", [
@@ -196,13 +213,15 @@ def test_gemini_counts_envelope_parsing_toward_attempt_timeout():
     assert error.value.kind == "timeout"
 
 
-def test_gemini_propagates_external_cancellation():
+def test_gemini_propagates_external_cancellation(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     async def handle(_request):
         asyncio.current_task().cancel()
         await asyncio.sleep(0)
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(generate(handle))
+    assert_gemini_log(caplog, "cancelled")
 
 
 def assert_local_limit(error):
@@ -229,7 +248,8 @@ def test_successful_gemini_request_acquires_permission_before_http():
     limiter.try_acquire.assert_called_once_with()
 
 
-def test_local_gemini_limit_does_not_reach_http():
+def test_local_gemini_limit_does_not_reach_http(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     requests = []
     limiter = Mock(spec=GeminiRateLimiter)
     limiter.try_acquire.return_value = False
@@ -248,6 +268,7 @@ def test_local_gemini_limit_does_not_reach_http():
         assert_local_limit(error.value)
 
     asyncio.run(scenario())
+    assert_gemini_log(caplog, "error", attempted=False, error_kind="local_rate_limit")
 
 
 def test_invalid_request_is_prepared_before_gemini_permission():

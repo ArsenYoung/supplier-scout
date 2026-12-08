@@ -1,5 +1,5 @@
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
@@ -323,13 +323,13 @@ def _validate_candidate(
     content: str,
     anchors: set[str],
     other_anchors: set[str],
-) -> Supplier | None:
+) -> Supplier | str:
     if candidate.source_id != source.id or candidate.source_url != source.url:
-        return None
+        return "source_mismatch"
     if candidate.is_b2b is not True or candidate.product_match not in ("exact", "related"):
-        return None
+        return "b2b_or_product_mismatch"
     if candidate.product_match == "related" and not _contains(candidate.product, request.product):
-        return None
+        return "related_product_mismatch"
 
     evidence: dict[str, list[Evidence]] = defaultdict(list)
     for item in candidate.evidence:
@@ -346,7 +346,7 @@ def _validate_candidate(
         "is_b2b": evidence["is_b2b"],
     }
     if not all(supported.values()):
-        return None
+        return "missing_required_evidence"
 
     if candidate.location:
         name = normalize_whitespace(candidate.name)
@@ -365,7 +365,7 @@ def _validate_candidate(
         candidate, request.region, evidence, supported, anchors, other_anchors, texts[0],
     )
     if geo_status is None:
-        return None
+        return "region_excluded"
 
     values = {
         field: getattr(candidate, field) if supported.get(field) else None
@@ -408,6 +408,19 @@ def validate_suppliers(
     *,
     max_source_chars: int = DEFAULT_MAX_SOURCE_CHARS,
 ) -> list[Supplier]:
+    suppliers, _ = validate_suppliers_with_rejections(
+        candidates, source, request, max_source_chars=max_source_chars,
+    )
+    return suppliers
+
+
+def validate_suppliers_with_rejections(
+    candidates: Sequence[SupplierCandidate],
+    source: SourceDocument,
+    request: SearchRequest,
+    *,
+    max_source_chars: int,
+) -> tuple[list[Supplier], Counter[str]]:
     title, content = source_excerpt(source, max_source_chars)
     texts = normalize_whitespace(title), normalize_whitespace(content)
     # Structural address matching needs a complete final line.
@@ -417,10 +430,13 @@ def validate_suppliers(
     offer_anchors = [_offer_anchors(candidate, source, texts) for candidate in candidates]
     all_anchors = set().union(*offer_anchors)
     suppliers = []
+    rejections: Counter[str] = Counter()
     for candidate, anchors in zip(candidates, offer_anchors, strict=True):
         supplier = _validate_candidate(
             candidate, source, request, texts, content, anchors, all_anchors - anchors,
         )
-        if supplier is not None:
+        if isinstance(supplier, str):
+            rejections[supplier] += 1
+        else:
             suppliers.append(supplier)
-    return suppliers
+    return suppliers, rejections

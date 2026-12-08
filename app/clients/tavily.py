@@ -1,10 +1,14 @@
 import asyncio
+import logging
 from uuid import uuid4
 
 import httpx
 from pydantic import SecretStr, ValidationError
 
 from app.models import SourceDocument
+from app.observability import observe_provider
+
+logger = logging.getLogger(__name__)
 
 _SEARCH_URL = "https://api.tavily.com/search"
 _HTTP_ERROR_KINDS = {
@@ -38,35 +42,39 @@ class TavilyClient:
         self._max_results = max_results
 
     async def search(self, query: str) -> list[SourceDocument]:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout_s
-        try:
-            async with asyncio.timeout_at(deadline):
-                response = await self._http.post(
-                    _SEARCH_URL,
-                    headers={
-                        "Authorization": f"Bearer {self._api_key.get_secret_value()}"
-                    },
-                    json={
-                        "query": query,
-                        "search_depth": "basic",
-                        "include_raw_content": True,
-                        "auto_parameters": False,
-                        "max_results": self._max_results,
-                    },
-                    timeout=self._timeout_s,
-                    follow_redirects=False,
-                )
-                documents = self._parse_response(response)
-                if loop.time() >= deadline:
-                    raise TimeoutError
-                return documents
-        except (TimeoutError, httpx.TimeoutException):
-            kind = "timeout"
-        except httpx.RequestError:
-            kind = "network"
+        with observe_provider(logger, "tavily", TavilyError) as call:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self._timeout_s
+            try:
+                async with asyncio.timeout_at(deadline):
+                    request = self._http.build_request(
+                        "POST",
+                        _SEARCH_URL,
+                        headers={
+                            "Authorization": f"Bearer {self._api_key.get_secret_value()}"
+                        },
+                        json={
+                            "query": query,
+                            "search_depth": "basic",
+                            "include_raw_content": True,
+                            "auto_parameters": False,
+                            "max_results": self._max_results,
+                        },
+                        timeout=self._timeout_s,
+                    )
+                    call.start_http_attempt()
+                    response = await self._http.send(request, follow_redirects=False)
+                    call.http_status = response.status_code
+                    documents = self._parse_response(response)
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    return documents
+            except (TimeoutError, httpx.TimeoutException):
+                kind = "timeout"
+            except httpx.RequestError:
+                kind = "network"
 
-        raise TavilyError(kind)
+            raise TavilyError(kind)
 
     @staticmethod
     def _parse_response(response: httpx.Response) -> list[SourceDocument]:

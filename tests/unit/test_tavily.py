@@ -37,7 +37,45 @@ def run_search(handler, *, max_results=6):
     return asyncio.run(run())
 
 
-def test_search_sends_one_request_and_prefers_raw_content():
+def assert_tavily_log(caplog, outcome, *, http_status=None, error_kind=None):
+    records = [record for record in caplog.records
+               if getattr(record, "event", None) == "provider.finished"]
+    assert len(records) == 1, "Expected one Tavily completion event"
+    record = records[0]
+    assert (record.provider, record.outcome, record.http_attempted) == ("tavily", outcome, True)
+    assert getattr(record, "http_status", None) == http_status
+    assert getattr(record, "error_kind", None) == error_kind
+    assert record.duration_ms >= 0
+
+
+def test_tavily_invalid_unicode_does_not_count_an_http_attempt(caplog):
+    caplog.set_level(logging.INFO, logger="app")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"results": []})
+
+    async def scenario():
+        async with mock_tavily(handle) as client:
+            await client.search("synthetic-private-query" + chr(0xD800))
+
+    with pytest.raises(UnicodeEncodeError):
+        asyncio.run(scenario())
+
+    assert requests == []
+    record, = [record for record in caplog.records
+               if getattr(record, "event", None) == "provider.finished"]
+    assert (record.provider, record.outcome) == ("tavily", "error")
+    assert getattr(record, "http_status", None) is None
+    diagnostics = caplog.text + repr([vars(record) for record in caplog.records])
+    assert "synthetic-private-query" not in diagnostics
+    assert API_KEY not in diagnostics
+    assert record.http_attempted is False
+
+
+def test_search_sends_one_request_and_prefers_raw_content(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     requests = []
 
     def handle(request):
@@ -70,6 +108,7 @@ def test_search_sends_one_request_and_prefers_raw_content():
     assert str(document.url) == "https://example.com/supplier"
     assert document.title == "Поставщик"
     assert document.content == "Полный текст"
+    assert_tavily_log(caplog, "success", http_status=200)
 
 
 @pytest.mark.parametrize(
@@ -217,6 +256,7 @@ def test_search_classifies_http_errors_without_retry_or_secret(
     assert API_KEY not in "".join(traceback.format_exception(error.value))
     assert API_KEY not in caplog.text
     assert len(requests) == 1
+    assert_tavily_log(caplog, "error", http_status=status_code, error_kind=kind)
 
 
 @pytest.mark.parametrize(
@@ -238,6 +278,7 @@ def test_search_wraps_transport_errors_without_leaking_the_key(
 
     assert error.value.kind == kind
     assert error.value.status_code is None
+    assert_tavily_log(caplog, "error", error_kind=kind)
     assert API_KEY not in "".join(traceback.format_exception(error.value))
     assert API_KEY not in caplog.text
     assert len(requests) == 1
@@ -297,7 +338,8 @@ def test_search_reports_timeout_when_response_parsing_exhausts_the_budget():
     assert error.value.kind == "timeout"
 
 
-def test_search_propagates_external_cancellation_to_the_caller():
+def test_search_propagates_external_cancellation_to_the_caller(caplog):
+    caplog.set_level(logging.INFO, logger="app")
     async def cancel_search():
         started = asyncio.Event()
         stopped = asyncio.Event()
@@ -323,3 +365,4 @@ def test_search_propagates_external_cancellation_to_the_caller():
             assert stopped.is_set()
 
     asyncio.run(asyncio.wait_for(cancel_search(), timeout=1))
+    assert_tavily_log(caplog, "cancelled")

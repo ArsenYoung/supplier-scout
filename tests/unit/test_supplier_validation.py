@@ -1,13 +1,17 @@
 import asyncio
 import json
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.clients.gemini import GeminiClient
+from app.clients.tavily import TavilyClient
+from app.config import Settings
 from app.domain.validation import validate_suppliers
 from app.models import Evidence, GeoStatus, SearchRequest, SourceDocument, Supplier, SupplierCandidate
 from app.services.extractor import Extractor
+from app.services.search import SearchService
 
 REQUEST = SearchRequest(product="моцарелла", region="Москва")
 SELLER = "Сырный двор"
@@ -189,6 +193,52 @@ def test_removes_unverified_optionals_and_preserves_candidate():
         (field, OFFER) for field in REQUIRED_FIELDS
     }
     assert item.model_dump() == before
+
+
+@pytest.mark.parametrize(("indexes", "rejection_reasons"), [
+    pytest.param((0,), {"source_mismatch": 1}, id="source-mismatch"),
+    pytest.param((1,), {"b2b_or_product_mismatch": 1}, id="b2b-or-product-mismatch"),
+    pytest.param((2,), {"related_product_mismatch": 1}, id="related-product-mismatch"),
+    pytest.param((3,), {"missing_required_evidence": 1}, id="missing-required-evidence"),
+    pytest.param((4,), {"region_excluded": 1}, id="region-excluded"),
+    pytest.param(
+        (0, 3, 0, 4),
+        {"source_mismatch": 2, "missing_required_evidence": 1, "region_excluded": 1},
+        id="mixed-with-repeated-reason",
+    ),
+])
+def test_search_reports_rejection_reasons_from_validation(monkeypatch, caplog, indexes, rejection_reasons):
+    caplog.set_level(logging.INFO, logger="app")
+    restriction = f"{SELLER}: моцарелла оптом, доставка в регион Москва не осуществляется."
+    related_offer = f"{SELLER}: пармезан оптом."
+    source = document(OFFER, restriction, related_offer)
+    accepted = candidate(source, price="500 ₽/кг", phone="+7 495 123-45-67")
+    rejected = [
+        candidate(source).model_copy(update={"source_id": "other"}),
+        candidate(source, is_b2b=False),
+        candidate(source, product="пармезан", product_match="related", offer=related_offer),
+        candidate(source, quotes={"name": None}),
+        candidate(source, offer=restriction, delivery_to_target="not_served",
+                  quotes={"delivery_to_target": restriction}),
+    ]
+    tavily = AsyncMock(spec=TavilyClient)
+    tavily.search.side_effect = [[source], []]
+    service = SearchService(tavily, AsyncMock(spec=GeminiClient), settings=Settings(_env_file=None))
+    candidates = [accepted, *(rejected[index].model_copy(deep=True) for index in indexes)]
+    monkeypatch.setattr(Extractor, "extract", AsyncMock(return_value=candidates))
+
+    result = asyncio.run(service.search(REQUEST))
+
+    supplier, = result.suppliers
+    assert supplier.price is None
+    assert supplier.phone is None
+    records = [record for record in caplog.records
+               if getattr(record, "event", None) == "search.stage_finished"
+               and record.stage == "validation"]
+    assert len(records) == 1, "Expected aggregate validation event"
+    record = records[0]
+    assert (record.accepted, record.rejected) == (1, len(indexes))
+    assert record.rejection_reasons == rejection_reasons
 
 
 def test_phone_in_source_must_be_supported_for_phone_field():

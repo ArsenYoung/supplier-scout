@@ -1,12 +1,15 @@
 import asyncio
 import logging
 from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 from app.models import SearchRequest, SearchResult, SearchWarning
+from app.observability import duration_ms, log_event, request_id
 from app.services.search import SearchService
 
 router = APIRouter()
@@ -48,24 +51,50 @@ async def search_until_disconnect(
     responses={503: {"model": SearchResult}, 504: {"model": SearchResult}},
 )
 async def search_api(query: SearchRequest, request: Request, response: Response) -> SearchResult | Response:
-    service = request.app.state.search_service
-    if service is None:
-        raise HTTPException(status_code=503, detail="Поиск временно недоступен")
+    token = request_id.set(uuid4().hex)
+    started = perf_counter()
+    status = "unexpected_error"
+    http_status = None
+    summary = {}
+    try:
+        log_event(logger, "search.started")
+        service = request.app.state.search_service
+        if service is None:
+            status, http_status = "unavailable", 503
+            raise HTTPException(status_code=http_status, detail="Поиск временно недоступен")
 
-    lock = request.app.state.search_lock
-    if lock.locked():
-        raise HTTPException(status_code=429, detail="Уже выполняется другой поиск")
+        lock = request.app.state.search_lock
+        if lock.locked():
+            status, http_status = "busy", 429
+            raise HTTPException(status_code=http_status, detail="Уже выполняется другой поиск")
 
-    # The unlocked acquire has no suspension point, so competing requests do not queue.
-    async with lock:
+        # The unlocked acquire has no suspension point, so competing requests do not queue.
+        async with lock:
+            try:
+                result = await search_until_disconnect(request, service, query)
+            except Exception:
+                http_status = 500
+                raise HTTPException(status_code=http_status, detail="Не удалось выполнить поиск") from None
+
+        if result is None:
+            status, http_status = "disconnected", 499
+            return Response(status_code=http_status)
+        if result.status == "failed":
+            response.status_code = 504 if SearchWarning.DEADLINE_EXCEEDED in result.warnings else 503
+        status = result.status
+        http_status = 200 if response.status_code is None else response.status_code
+        summary = {"supplier_count": len(result.suppliers), "warnings": [warning.value for warning in result.warnings]}
+        return result
+    except asyncio.CancelledError:
+        status, http_status = "cancelled", None
+        raise
+    finally:
         try:
-            result = await search_until_disconnect(request, service, query)
-        except Exception as error:
-            logger.error("Unexpected search error (%s)", type(error).__name__)
-            raise HTTPException(status_code=500, detail="Не удалось выполнить поиск") from None
-
-    if result is None:
-        return Response(status_code=499)
-    if result.status == "failed":
-        response.status_code = 504 if SearchWarning.DEADLINE_EXCEEDED in result.warnings else 503
-    return result
+            log_event(
+                logger, "search.finished", status=status, http_status=http_status,
+                duration_ms=duration_ms(started),
+                level=logging.ERROR if status == "unexpected_error" else logging.INFO,
+                **summary,
+            )
+        finally:
+            request_id.reset(token)

@@ -85,7 +85,14 @@ Gemini Client и Extractor проверены офлайн. Extractor прини
 
 **Локальная Docker-проверка принята.** Образ `supplier-scout:mvp-local` собран на Python 3.12. Контейнер запущен без API-ключей и `.env` с одним Uvicorn worker и динамическим `PORT=8081`. Все четыре GET-запроса вернули HTTP 200: `/health`, `/`, `/static/js/search.js` и `/static/css/bootstrap.min.css`. Ответ `/health` содержал `{"status":"ok"}`, статические файлы имели непустое тело и корректный Content-Type. Полный pytest — **310 passed**, включая браузерный тест.
 
-Следующий этап — **Railway Deployment**.
+## Railway Deployment, Cloud Smoke Test и Search Pipeline Observability
+
+- **Railway Deployment и Cloud Smoke Test завершены успешно.** В развёрнутом MVP работает живой сквозной поиск через Tavily и Gemini.
+- **Search Pipeline Observability принят независимым ревью Work.** Стандартный `logging` с существующим `LOG_LEVEL` связывает события `search.started`, `provider.finished`, `search.stage_finished` и `search.finished` одним серверным `request_id`. Логи содержат длительности, фактические HTTP-попытки, результаты провайдеров, счётчики этапов, агрегированные причины отклонения и итоговый статус.
+- Приложение исключает из записей ключи, заголовки, чувствительные URL, пользовательский ввод, промпты, содержимое источников, сырые ответы и тексты исключений. Транспортные логгеры `httpx` и `httpcore` подавляются на время работы приложения. События проверены локально через Uvicorn с подменёнными провайдерами.
+- Последний полный `pytest -ra` после исправлений по ревью — **337 passed, 1 skipped**. Браузерный тест пропущен из-за отсутствия Playwright для Node.js. `git diff --check` прошёл.
+
+Следующий этап — **диагностика качества поисковой выдачи на Railway**.
 
 ### Backlog
 
