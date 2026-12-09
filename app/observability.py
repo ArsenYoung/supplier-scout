@@ -3,7 +3,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import perf_counter
 
 request_id: ContextVar[str | None] = ContextVar("request_id", default=None)
@@ -45,11 +45,16 @@ def count_http_attempts() -> Iterator[HttpAttempts]:
 
 @dataclass
 class ProviderCall:
-    http_attempted: bool = False
+    http_attempts: int = 0
     http_status: int | None = None
+    first_http_status: int | None = None
+    http_models: list[str] = field(default_factory=list)
 
-    def start_http_attempt(self) -> None:
-        self.http_attempted = True
+    def start_http_attempt(self, *, model: str | None = None) -> None:
+        self.http_attempts += 1
+        self.http_status = None
+        if model is not None:
+            self.http_models.append(model)
         attempts = _http_attempts.get()
         if attempts is not None:
             attempts.count += 1
@@ -76,6 +81,8 @@ def observe_provider(
     finally:
         log_event(
             logger, "provider.finished", provider=provider, outcome=outcome,
-            duration_ms=duration_ms(started), http_attempted=call.http_attempted,
-            http_status=call.http_status, error_kind=error_kind,
+            duration_ms=duration_ms(started), http_attempted=bool(call.http_attempts),
+            http_attempts=call.http_attempts, http_status=call.http_status,
+            first_http_status=call.first_http_status, http_models=tuple(call.http_models) or None,
+            error_kind=error_kind,
         )

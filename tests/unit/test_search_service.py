@@ -19,15 +19,16 @@ from app.clients.gemini import GeminiClient, GeminiError
 from app.clients.gemini_rate_limiter import GeminiRateLimiter
 from app.clients.tavily import TavilyClient, TavilyError
 from app.config import Settings
-from app.domain import validation
 from app.models import SearchRequest, SourceDocument
-from app.services.extractor import Extractor
-from app.services.search import SearchService
+from app.observability import request_id
+from app.services.search import Extractor, SearchService
 
 REQUEST = SearchRequest(product="моцарелла", region="Москва")
-LOCAL_QUERY = "моцарелла оптом поставщики Москва"
-DELIVERY_QUERY = "моцарелла оптом поставщики доставка Москва"
+LOCAL_QUERY = "моцарелла оптом отдел продаж телефон Москва"
+DELIVERY_QUERY = "моцарелла оптом условия доставки Москва"
 EMPTY_RESPONSE = '{"suppliers": []}'
+GEMINI_PRIMARY_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODEL = "gemini-3.1-flash-lite"
 
 
 def result_model():
@@ -119,14 +120,15 @@ def source(source_id, *, url=None, content=None):
 
 def offer(name, *, email=None, supported=True):
     product_quote = f"{name}: моцарелла оптом."
-    contact_quote = f"Email компании «{name}»: {email}." if email else None
-    content = "\n".join(filter(None, (product_quote, contact_quote)))
+    content = product_quote
     evidence = [
         {"field": field, "quote": product_quote}
         for field in ("name", "product", "product_match", "is_b2b")
         if supported or field != "is_b2b"
     ]
-    if contact_quote:
+    if email:
+        contact_quote = f"Контакты компании {name}\nE-mail\n{email}"
+        content += f"\n{contact_quote}\nАдрес: Москва, ул. Тестовая, 1"
         evidence.append({"field": "email", "quote": contact_quote})
     return content, json.dumps({"suppliers": [{
         "name": name, "product": REQUEST.product, "product_match": "exact", "is_b2b": True,
@@ -153,6 +155,46 @@ def gemini_response(reply):
         "finishReason": "STOP",
         "content": {"parts": [{"text": reply}]},
     }]})
+
+
+def gemini_request_content(request):
+    prompt = json.loads(request.content)["contents"][0]["parts"][0]["text"]
+    return json.loads(prompt.rsplit("\n\n", 1)[-1])["source"]["content"]
+
+
+def gemini_request_model(request):
+    return request.url.path.removeprefix("/v1beta/models/").removesuffix(":generateContent")
+
+
+@pytest.fixture
+def gemini_retry_wait(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    original_sleep = asyncio.sleep
+
+    async def sleep(delay):
+        if delay == 0:
+            await original_sleep(0)
+            return
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    return started, release, finished
+
+
+async def assert_reached_before_completion(signal, operation, message):
+    waiter = asyncio.create_task(signal.wait())
+    try:
+        await asyncio.wait((waiter, operation), return_when=asyncio.FIRST_COMPLETED)
+        assert signal.is_set(), message
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 def test_gemini_minute_limit_survives_sequential_searches():
@@ -980,7 +1022,8 @@ def test_result_and_warning_order_are_independent_of_completion_order(monkeypatc
         tavily_starts = []
         extraction_starts = []
         validated = []
-        original_validate = validation.validate_suppliers_with_rejections
+        search_module = import_module("app.services.search")
+        original_validate = search_module.validate_suppliers_with_rejections
 
         def track_validation(candidates, document, request, **limits):
             validated.append(document.id)
@@ -1018,7 +1061,6 @@ def test_result_and_warning_order_are_independent_of_completion_order(monkeypatc
                 assert await wait_for_signal(completed.get(), f"завершение запроса {key!r}") == key
 
         service, _, _ = make_service(local, delivery, generate)
-        search_module = import_module("app.services.search")
         with monkeypatch.context() as patch:
             patch.setattr(search_module, "validate_suppliers_with_rejections", track_validation)
             task = asyncio.create_task(service.search(REQUEST))
@@ -1079,3 +1121,267 @@ def test_extraction_counts_only_actual_gemini_http_attempts(monkeypatch, caplog)
     stage, = [r for r in caplog.records if getattr(r, "event", None) == "search.stage_finished"
               and r.stage == "extraction"]
     assert stage.http_attempts == len(requests) == 1
+
+
+@pytest.mark.parametrize("allow_fallback", [True, False], ids=["sent", "denied"])
+def test_search_observability_counts_only_sent_gemini_attempts(allow_fallback, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="app")
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    content, reply = offer("Янтарь")
+    requests = []
+    limiter = Mock(wraps=GeminiRateLimiter(3 if allow_fallback else 2, clock=lambda: 0.0))
+
+    def handle(request):
+        document = gemini_request_content(request)
+        requests.append(document)
+        if document == content:
+            return gemini_response(reply)
+        assert document == "retry"
+        if requests.count(document) == 1:
+            return httpx.Response(503)
+        return gemini_response(EMPTY_RESPONSE)
+
+    async def scenario():
+        token = request_id.set("gemini-retry-test")
+        try:
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+                service = service_with_gemini_http(
+                    http, limiter, [source("ready", content=content), source("retry")], concurrency=1,
+                )
+                return await service.search(REQUEST)
+        finally:
+            request_id.reset(token)
+
+    result = run(scenario())
+    assert [row.name for row in result.suppliers] == ["Янтарь"]
+    expected = ("success", []) if allow_fallback else ("partial", ["gemini_limit"])
+    assert (result.status, result.warnings) == expected
+
+    assert limiter.try_acquire.call_count == 3
+    assert requests == ([content, "retry", "retry"] if allow_fallback else [content, "retry"])
+    providers = [record for record in caplog.records if getattr(record, "event", None) == "provider.finished"
+                 and record.provider == "gemini"]
+    ready, retried = providers
+    assert ready.http_attempts == 1
+    assert retried.http_attempted
+    assert retried.http_attempts == (2 if allow_fallback else 1)
+    assert retried.first_http_status == 503
+    assert retried.http_status == (200 if allow_fallback else 503)
+    assert retried.outcome == ("success" if allow_fallback else "error")
+    assert getattr(retried, "error_kind", None) == (None if allow_fallback else "local_rate_limit")
+    stage, = [record for record in caplog.records if getattr(record, "event", None) == "search.stage_finished"
+              and record.stage == "extraction"]
+    assert stage.http_attempts == len(requests)
+    assert stage.sources_processed == (2 if allow_fallback else 1)
+    assert all(record.request_id == "gemini-retry-test" for record in (*providers, stage))
+    primary_models = (GEMINI_PRIMARY_MODEL,)
+    expected_models = (*primary_models, GEMINI_FALLBACK_MODEL) if allow_fallback else primary_models
+    assert getattr(retried, "http_models", None) == expected_models
+    assert getattr(ready, "http_models", None) == primary_models
+
+
+@pytest.mark.parametrize(("fallback_status", "warning"), [(429, "gemini_limit"), (503, "gemini_error")])
+def test_search_preserves_ready_supplier_when_both_gemini_models_fail(fallback_status, warning, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    content, reply = offer("Янтарь")
+    limiter = Mock(wraps=GeminiRateLimiter(6, clock=lambda: 0.0))
+    requests = []
+
+    def handle(request):
+        document = gemini_request_content(request)
+        requests.append((document, gemini_request_model(request)))
+        if document == content:
+            return gemini_response(reply)
+        if document == "queued":
+            return gemini_response(EMPTY_RESPONSE)
+        assert document == "unavailable"
+        return httpx.Response(503 if len(requests) == 2 else fallback_status)
+
+    async def scenario():
+        documents = [source("ready", content=content), source("unavailable"), source("queued")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(http, limiter, documents, concurrency=1)
+            return await service.search(REQUEST)
+
+    result = run(scenario())
+
+    assert (result.status, result.warnings) == ("partial", [warning])
+    assert [row.name for row in result.suppliers] == ["Янтарь"]
+    expected_requests = [
+        (content, GEMINI_PRIMARY_MODEL),
+        ("unavailable", GEMINI_PRIMARY_MODEL),
+        ("unavailable", GEMINI_FALLBACK_MODEL),
+    ]
+    if fallback_status == 503:
+        expected_requests.append(("queued", GEMINI_PRIMARY_MODEL))
+    sleep.assert_awaited_once_with(1.0)
+    assert limiter.try_acquire.call_count == len(expected_requests)
+    assert requests == expected_requests
+
+
+@pytest.mark.parametrize("outcome", ["deadline", "cancellation", "completion"])
+def test_search_keeps_gemini_slot_until_document_finishes(outcome, gemini_retry_wait, monkeypatch):
+    async def scenario():
+        started, release, finished = gemini_retry_wait
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        offset = 0.0
+        monkeypatch.setattr(loop, "time", lambda: clock() + offset)
+        content, reply = offer("Янтарь")
+        limiter = Mock(wraps=GeminiRateLimiter(6))
+        requests = []
+        second_http_started = asyncio.Event()
+        release_second_http = asyncio.Event()
+        retry_document_finished = asyncio.Event()
+        original_extract = Extractor.extract
+
+        async def track_retry_extraction(self, document, request):
+            result = await original_extract(self, document, request)
+            if document.id == "retry":
+                retry_document_finished.set()
+            return result
+
+        async def handle(request):
+            document = gemini_request_content(request)
+            requests.append(document)
+            if document == "retry":
+                if requests.count(document) == 1:
+                    return httpx.Response(503)
+                second_http_started.set()
+                await release_second_http.wait()
+            if document == "queued" and outcome == "completion":
+                assert retry_document_finished.is_set(), "The queued document sent HTTP before extraction finished"
+            return gemini_response(reply if document == content else EMPTY_RESPONSE)
+
+        monkeypatch.setattr(Extractor, "extract", track_retry_extraction)
+        documents = [source("ready", content=content), source("retry"), source("queued")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(
+                http, limiter, documents, concurrency=1, search_external_deadline_s=1.5,
+            )
+            search = asyncio.create_task(service.search(REQUEST))
+            try:
+                await assert_reached_before_completion(started, search, "Search finished before waiting for retry")
+                assert requests == [content, "retry"], "A queued document used the slot during retry delay"
+                assert not finished.is_set()
+                if outcome == "completion":
+                    release.set()
+                    await assert_reached_before_completion(
+                        second_http_started, search, "Search finished without sending the retry",
+                    )
+                    assert requests == [content, "retry", "retry"], "A queued document used the slot during retry HTTP"
+                    assert not retry_document_finished.is_set()
+                    release_second_http.set()
+                    result = await search
+                    assert (result.status, result.warnings) == ("success", [])
+                    assert finished.is_set() and retry_document_finished.is_set()
+                    assert requests == [content, "retry", "retry", "queued"]
+                    assert limiter.try_acquire.call_count == 4
+                    return
+
+                if outcome == "deadline":
+                    offset = 2.0
+                    result = await search
+                    assert [row.name for row in result.suppliers] == ["Янтарь"]
+                    assert (result.status, result.warnings) == ("partial", ["deadline_exceeded"])
+                else:
+                    search.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await search
+                assert finished.is_set(), "Search ended before retry wait was cleaned up"
+                assert requests == [content, "retry"]
+                assert limiter.try_acquire.call_count == 2
+            finally:
+                release.set()
+                release_second_http.set()
+                if not search.done():
+                    search.cancel()
+                await asyncio.gather(search, return_exceptions=True)
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("limit_before_wait", [True, False], ids=["429-before-wait", "429-during-wait"])
+def test_gemini_429_stops_queued_documents_and_allows_an_active_document_to_retry(
+    limit_before_wait, gemini_retry_wait, monkeypatch,
+):
+    async def scenario():
+        started, release, finished = gemini_retry_wait
+        release_503 = asyncio.Event()
+        release_429 = asyncio.Event()
+        initial_requests_sent = asyncio.Event()
+        retry_finished = asyncio.get_running_loop().create_future()
+        limit_finished = asyncio.Event()
+        content, reply = offer("Янтарь")
+        limiter = Mock(wraps=GeminiRateLimiter(6))
+        requests = []
+        original_extract = Extractor.extract
+
+        async def track_extraction(self, document, request):
+            try:
+                return await original_extract(self, document, request)
+            finally:
+                if document.id == "limited":
+                    limit_finished.set()
+                elif document.id == "retry":
+                    retry_finished.set_result(None)
+
+        async def handle(request):
+            document = gemini_request_content(request)
+            requests.append(document)
+            if len(requests) == 2:
+                initial_requests_sent.set()
+            if document == "limited":
+                await release_429.wait()
+                return httpx.Response(429)
+            if document == content:
+                if requests.count(document) == 1:
+                    await release_503.wait()
+                    return httpx.Response(503)
+                return gemini_response(reply)
+            pytest.fail("A queued document sent an HTTP request after another document received 429")
+
+        monkeypatch.setattr(Extractor, "extract", track_extraction)
+        documents = [source("retry", content=content), source("limited"), source("queued")]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            service = service_with_gemini_http(http, limiter, documents, concurrency=2)
+            search = asyncio.create_task(service.search(REQUEST))
+            try:
+                await initial_requests_sent.wait()
+                first_requests = requests.copy()
+                assert sorted(first_requests) == sorted([content, "limited"])
+                if limit_before_wait:
+                    release_429.set()
+                    await limit_finished.wait()
+                    assert not started.is_set()
+
+                release_503.set()
+                await assert_reached_before_completion(
+                    started, retry_finished, "The document finished after HTTP 503 without waiting for a retry",
+                )
+                if not limit_before_wait:
+                    assert not limit_finished.is_set()
+                    release_429.set()
+                    await limit_finished.wait()
+
+                assert not retry_finished.done()
+                assert not finished.is_set()
+                assert requests == first_requests
+                release.set()
+                result = await search
+            finally:
+                release_503.set()
+                release_429.set()
+                release.set()
+                if not search.done():
+                    search.cancel()
+                await asyncio.gather(search, return_exceptions=True)
+
+        assert requests == [*first_requests, content]
+        assert limiter.try_acquire.call_count == 3
+        assert retry_finished.done() and finished.is_set()
+        assert [row.name for row in result.suppliers] == ["Янтарь"]
+        assert (result.status, result.warnings) == ("partial", ["gemini_limit"])
+
+    run(scenario())

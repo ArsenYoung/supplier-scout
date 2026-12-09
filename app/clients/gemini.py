@@ -1,5 +1,9 @@
 import asyncio
 import logging
+import re
+import time
+from datetime import UTC
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -10,11 +14,42 @@ from app.observability import observe_provider
 
 logger = logging.getLogger(__name__)
 
-_GENERATE_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    "gemini-3.5-flash-lite:generateContent"
-)
+_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+_PRIMARY_MODEL = "gemini-3.5-flash-lite"
+_FALLBACK_MODEL = "gemini-3.1-flash-lite"
+_GENERATE_URL = f"{_MODELS_URL}/{_PRIMARY_MODEL}:generateContent"
+_FALLBACK_GENERATE_URL = f"{_MODELS_URL}/{_FALLBACK_MODEL}:generateContent"
 _HTTP_ERROR_KINDS = {401: "access", 403: "access", 429: "rate_limit"}
+_DEFAULT_RETRY_DELAY_S = 1.0
+_MAX_RETRY_DELAY_S = 2.0
+# HTTP-date accepts IMF-fixdate and the legacy RFC 850 and asctime formats.
+_HTTP_DATE = re.compile(
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT"
+    r"|(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),"
+    r" \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT"
+    r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [A-Z][a-z]{2} (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}",
+    re.ASCII,
+)
+
+
+def _retry_delay_s(retry_after: str | None) -> float:
+    if retry_after is None:
+        return _DEFAULT_RETRY_DELAY_S
+
+    value = retry_after.strip()
+    if value.isascii() and value.isdecimal():
+        delay = float(value)
+    elif _HTTP_DATE.fullmatch(value):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=UTC)
+            delay = retry_at.timestamp() - time.time()
+        except (ValueError, OverflowError, OSError):
+            return _DEFAULT_RETRY_DELAY_S
+    else:
+        return _DEFAULT_RETRY_DELAY_S
+    return max(_DEFAULT_RETRY_DELAY_S, delay)
 
 
 class GeminiError(Exception):
@@ -46,28 +81,54 @@ class GeminiClient:
             deadline = loop.time() + self._timeout_s
             try:
                 async with asyncio.timeout_at(deadline):
-                    request = self._http.build_request(
-                        "POST",
-                        _GENERATE_URL,
-                        headers={"x-goog-api-key": self._api_key.get_secret_value()},
-                        json={
-                            "contents": [{"parts": [{"text": prompt}]}],
-                            "generationConfig": {
-                                "responseMimeType": "application/json",
-                                "responseJsonSchema": response_schema,
-                                "maxOutputTokens": self._max_output_tokens,
-                            },
+                    payload = {
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {
+                            "responseMimeType": "application/json",
+                            "responseJsonSchema": response_schema,
+                            "maxOutputTokens": self._max_output_tokens,
                         },
-                        timeout=self._timeout_s,
+                    }
+                    endpoints = (
+                        (_PRIMARY_MODEL, _GENERATE_URL),
+                        (_FALLBACK_MODEL, _FALLBACK_GENERATE_URL),
                     )
-                    if loop.time() >= deadline:
-                        raise TimeoutError
-                    if self._rate_limiter is not None and not self._rate_limiter.try_acquire():
-                        raise GeminiError("local_rate_limit")
-                    call.start_http_attempt()
-                    response = await self._http.send(request, follow_redirects=False)
-                    call.http_status = response.status_code
-                    text = self._parse_response(response)
+                    for attempt, (model, url) in enumerate(endpoints):
+                        request = self._http.build_request(
+                            "POST",
+                            url,
+                            headers={"x-goog-api-key": self._api_key.get_secret_value()},
+                            json=payload,
+                            timeout=self._timeout_s,
+                        )
+                        if loop.time() >= deadline:
+                            raise TimeoutError
+                        if self._rate_limiter is not None and not self._rate_limiter.try_acquire():
+                            raise GeminiError("local_rate_limit")
+                        call.start_http_attempt(model=model)
+                        response = await self._http.send(request, follow_redirects=False)
+                        status = response.status_code
+                        call.http_status = status
+                        # Preserve a received quota signal for Search Service at the deadline.
+                        if status == 429:
+                            raise GeminiError(_HTTP_ERROR_KINDS[status], status_code=status)
+                        if loop.time() >= deadline:
+                            raise TimeoutError
+                        if attempt != 0 or status != 503:
+                            break
+
+                        call.first_http_status = status
+                        delay = _retry_delay_s(response.headers.get("Retry-After"))
+                        if delay > _MAX_RETRY_DELAY_S or delay >= deadline - loop.time():
+                            break
+                        await asyncio.sleep(delay)
+
+                    try:
+                        text = self._parse_response(response)
+                    except GeminiError:
+                        if loop.time() >= deadline:
+                            raise TimeoutError from None
+                        raise
                     if loop.time() >= deadline:
                         raise TimeoutError
                     return text

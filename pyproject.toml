@@ -19,7 +19,7 @@ dependencies = [
 test = ["pytest"]
 
 [tool.setuptools.packages.find]
-include = ["app", "app.*"]
+include = ["app", "app.*", "experiments.source_text_cleaning"]
 
 [tool.setuptools.package-data]
 app = ["templates/*.html", "static/css/*", "static/js/*.js"]

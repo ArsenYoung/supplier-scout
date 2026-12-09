@@ -16,12 +16,14 @@ from app.models import (
     source_excerpt,
 )
 
+_EXTENSION_LABEL = r"(?:доб\.?|добавочный|ext\.?)"
 _PHONE = re.compile(
     r"(?<![\w+])\+?\d(?:[ .()\-]*\d){9,14}"
-    r"(?:\s*(?:доб\.?|добавочный|ext\.?)\s*\d+)?(?![\w-])",
+    rf"(?:\s*{_EXTENSION_LABEL}\s*\d+)?(?![\w-])",
     re.IGNORECASE,
 )
-_EXTENSION = re.compile(r"(?:доб\.?|добавочный|ext\.?)\s*(\d+)$", re.IGNORECASE)
+_EXTENSION = re.compile(rf"{_EXTENSION_LABEL}\s*(\d+)$", re.IGNORECASE)
+_EXTENSION_START = re.compile(rf"\s*{_EXTENSION_LABEL}(?=\s|\d|\Z)", re.IGNORECASE)
 _EMAIL = re.compile(r"(?<![\w.+@-])[\w.+%-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
 _URL = re.compile(r"https?://[^\s<>\x22\x27«»]+", re.IGNORECASE)
 _URL_TYPE = TypeAdapter(AnyHttpUrl)
@@ -126,6 +128,53 @@ def contact_evidence(
     return supported, contact_page
 
 
+def _named_phone_evidence(
+    value: str, name: str, evidence: list[Evidence], texts: tuple[str, str],
+) -> list[Evidence]:
+    expected = phone_key(value.strip())
+    if expected is None:
+        return []
+
+    seller = " +".join(re.escape(part) for part in name.split())
+    label = re.compile(
+        rf'(?<!\w)Телефон(?: +компании)? +(?:«{seller}»|"{seller}"|{seller}) *: *\Z',
+        re.IGNORECASE,
+    )
+    occurrences = 0
+    named = []
+    for text in texts:
+        # Keep line boundaries and source offsets while allowing horizontal whitespace.
+        searchable = re.sub(r"[^\S\r\n]", " ", text)
+        for number in _PHONE.finditer(searchable):
+            if phone_key(normalize_whitespace(number[0])) != expected:
+                continue
+            occurrences += 1
+            start, end = number.span()
+            if _EXTENSION_START.match(searchable, end):
+                continue
+            line_start = max(searchable.rfind("\n", 0, start), searchable.rfind("\r", 0, start)) + 1
+            owner = label.search(searchable[line_start:start])
+            if owner is not None:
+                block = text[line_start + owner.start():end]
+                punctuation = text[end:end + 1]
+                named.append((block, normalize_whitespace(number[0]), punctuation))
+
+    supported = []
+    for item in evidence:
+        for block, number, punctuation in named:
+            quote = normalize_whitespace(item.quote)
+            if punctuation in {".", ",", ";"}:
+                quote = quote.removesuffix(punctuation)
+            normalized_block = normalize_whitespace(block)
+            if quote == normalized_block:
+                supported.append(item)
+                break
+            if occurrences == 1 and quote.endswith(number) and normalized_block.endswith(quote):
+                supported.append(item.model_copy(update={"quote": block}))
+                break
+    return supported
+
+
 def _offer_evidence(
     evidence: list[Evidence], anchors: set[str], other_anchors: set[str],
 ) -> list[Evidence]:
@@ -201,8 +250,10 @@ def _delivery_mentions(quote: str, territory: str) -> bool:
     )
 
 
-def _title_delivery_mentions(quote: str, territory: str, offer: str, product: str) -> bool:
+def _title_delivery_mentions(quote: str, territory: str, offer: str, product: str, title: str) -> bool:
     quote = normalize_whitespace(quote)
+    if quote == title:
+        quote = offer
     quote_start = offer.find(quote)
     if not quote or quote_start < 0:
         return False
@@ -274,7 +325,7 @@ def _geo_status(
         delivery_regions.extend(
             item for item in evidence["delivery_regions"]
             if item not in delivery_regions
-            and _title_delivery_mentions(item.quote, candidate.delivery_regions, title_offer, candidate.product)
+            and _title_delivery_mentions(item.quote, candidate.delivery_regions, title_offer, candidate.product, title)
         )
         supported["delivery_regions"] = delivery_regions
 
@@ -294,7 +345,7 @@ def _geo_status(
             delivery.extend(
                 item for item in evidence["delivery_to_target"]
                 if item not in delivery
-                and _title_delivery_mentions(item.quote, region, title_offer, candidate.product)
+                and _title_delivery_mentions(item.quote, region, title_offer, candidate.product, title)
             )
         if not delivery:
             supported.pop("location_matches_region", None)
@@ -321,6 +372,7 @@ def _validate_candidate(
     request: SearchRequest,
     texts: tuple[str, str],
     content: str,
+    phone_texts: tuple[str, str],
     anchors: set[str],
     other_anchors: set[str],
 ) -> Supplier | str:
@@ -361,9 +413,8 @@ def _validate_candidate(
                 )
             ]
 
-    geo_status = _geo_status(
-        candidate, request.region, evidence, supported, anchors, other_anchors, texts[0],
-    )
+    complete_title = normalize_whitespace(phone_texts[0])
+    geo_status = _geo_status(candidate, request.region, evidence, supported, anchors, other_anchors, complete_title)
     if geo_status is None:
         return "region_excluded"
 
@@ -375,13 +426,17 @@ def _validate_candidate(
     for field in _CONTACT_FORMATS:
         value = getattr(candidate, field)
         values[field] = None
-        if value and evidence[field]:
+        if not value or not evidence[field]:
+            continue
+        if field == "phone":
+            supported[field] = _named_phone_evidence(value, candidate.name, evidence[field], phone_texts)
+        else:
             supported[field], contact_page = contact_evidence(
                 field, value, candidate.name, evidence[field], texts,
             )
-            if supported[field]:
-                values[field] = _http_url(value) if field == "website" else value
-                website_contact |= contact_page
+            website_contact |= contact_page
+        if supported[field]:
+            values[field] = _http_url(value) if field == "website" else value
     for field in _COMMERCIAL_PREFIXES:
         value = getattr(candidate, field)
         scoped = _offer_evidence(evidence[field], anchors, other_anchors)
@@ -423,9 +478,14 @@ def validate_suppliers_with_rejections(
 ) -> tuple[list[Supplier], Counter[str]]:
     title, content = source_excerpt(source, max_source_chars)
     texts = normalize_whitespace(title), normalize_whitespace(content)
-    # Structural address matching needs a complete final line.
+    # Structural evidence needs complete lines and a complete title.
     if source.content[len(content):len(content) + 1] not in ("", "\n", "\r"):
         content = content.rpartition("\n")[0]
+    phone_content = content
+    if _EXTENSION_START.match(source.content, len(phone_content)):
+        # The next line can continue the last visible number with an extension.
+        phone_content = phone_content.rstrip().rpartition("\n")[0]
+    phone_texts = (title if title == (source.title or "") else "", phone_content)
     # Offer-level evidence can extend a unique quoted product fragment, limited to one offer.
     offer_anchors = [_offer_anchors(candidate, source, texts) for candidate in candidates]
     all_anchors = set().union(*offer_anchors)
@@ -433,7 +493,7 @@ def validate_suppliers_with_rejections(
     rejections: Counter[str] = Counter()
     for candidate, anchors in zip(candidates, offer_anchors, strict=True):
         supplier = _validate_candidate(
-            candidate, source, request, texts, content, anchors, all_anchors - anchors,
+            candidate, source, request, texts, content, phone_texts, anchors, all_anchors - anchors,
         )
         if isinstance(supplier, str):
             rejections[supplier] += 1

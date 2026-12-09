@@ -88,6 +88,128 @@ def web_app(monkeypatch, tmp_path):
     return app
 
 
+@pytest.fixture
+def search_with_mocked_providers(web_app, monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    monkeypatch.delenv("GEMINI_MAX_SOURCE_CHARS", raising=False)
+
+    def search(respond):
+        mock_transport = httpx.MockTransport(respond)
+
+        async def handle_request(_transport, request):
+            return await mock_transport.handle_async_request(request)
+
+        monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle_request)
+
+        async def scenario():
+            async with (
+                web_app.router.lifespan_context(web_app),
+                httpx.AsyncClient(transport=httpx.ASGITransport(app=web_app), base_url="http://test") as client,
+            ):
+                return await client.post("/api/search", json={"product": "Моцарелла", "region": "Москва"})
+
+        return asyncio.run(scenario())
+
+    return search
+
+
+def gemini_extraction_response(*suppliers):
+    return httpx.Response(200, json={"candidates": [{
+        "finishReason": "STOP",
+        "content": {"parts": [{"text": json.dumps({"suppliers": suppliers}, ensure_ascii=False)}]},
+    }]})
+
+
+@pytest.mark.parametrize("fallback_status", [200, 429], ids=["fallback-recovers", "partial-on-fallback-limit"])
+def test_search_endpoint_runs_experimental_pipeline(search_with_mocked_providers, fallback_status, monkeypatch):
+    from experiments.source_text_cleaning import extractor_v2
+
+    local_query = "Моцарелла оптом отдел продаж телефон Москва"
+    delivery_query = "Моцарелла оптом условия доставки Москва"
+    title = "Моцарелла оптом | Янтарь"
+    product_quote = "Моцарелла для пиццы."
+    cleaned_excerpt = f"\n{'а' * 12_100}\n{product_quote}"
+    raw_content = f"[Войти](/login){cleaned_excerpt}\n{'б' * 2_000}"
+    supplier = {
+        "name": "Янтарь", "product": "Моцарелла", "product_match": "exact", "is_b2b": True,
+        "location": None, "location_matches_region": None, "delivery_regions": None,
+        "delivery_to_target": None, "phone": "+7 900 000-00-10", "email": None, "website": None,
+        "price": None, "min_order": None, "delivery_terms": None,
+        "evidence": [{"field": "name", "quote": title}, {"field": "product", "quote": product_quote},
+                     {"field": "product_match", "quote": product_quote}],
+    }
+    queries = []
+    prompts = []
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.host == "api.tavily.com":
+            query = payload["query"]
+            queries.append(query)
+            if query == local_query:
+                return httpx.Response(200, json={"results": [{
+                    "url": "https://amber.test/catalog", "title": title, "raw_content": raw_content,
+                }]})
+            assert query == delivery_query
+            return httpx.Response(200, json={"results": [{
+                "url": "https://other.test/catalog", "content": "Другой источник",
+            }]})
+
+        assert request.url.host == "generativelanguage.googleapis.com"
+        rules, prompt_data = payload["contents"][0]["parts"][0]["text"].rsplit("\n\n", 1)
+        source = json.loads(prompt_data)["source"]
+        model = request.url.path.removeprefix("/v1beta/models/").removesuffix(":generateContent")
+        prompts.append((model, rules, source))
+        if source["title"] == title:
+            return gemini_extraction_response(supplier)
+        if model == "gemini-3.5-flash-lite":
+            return httpx.Response(503)
+        return gemini_extraction_response() if fallback_status == 200 else httpx.Response(fallback_status)
+
+    response = search_with_mocked_providers(respond)
+
+    assert response.status_code == 200
+    assert sorted(queries) == sorted([local_query, delivery_query])
+    assert [model for model, _, _ in prompts] == [
+        "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+    ]
+    assert prompts[0][2] == {"title": title, "content": cleaned_excerpt}
+    assert all(rules == extractor_v2._RULES for _, rules, _ in prompts)
+    result = response.json()
+    expected = ("success", []) if fallback_status == 200 else ("partial", ["gemini_limit"])
+    assert (result["status"], result["warnings"]) == expected
+    row, = result["suppliers"]
+    assert (row["name"], row["phone"]) == ("Янтарь", None)
+    assert list(row["sources"].values()) == ["https://amber.test/catalog"]
+    assert {item["quote"] for item in row["evidence"] if item["field"] == "is_b2b"} == {title}
+
+
+@pytest.mark.parametrize("title", [None, "Моцарелла оптом | Янтарь"], ids=["no-title", "title-only"])
+def test_search_endpoint_omits_incomplete_single_line(search_with_mocked_providers, title):
+    prompts = []
+    long_line = "Моцарелла оптом. " + "а" * 14_000
+
+    def respond(request):
+        payload = json.loads(request.content)
+        if request.url.host == "api.tavily.com":
+            return httpx.Response(200, json={"results": [{
+                "url": "https://amber.test/catalog", "title": title, "raw_content": long_line,
+            }]})
+        assert request.url.host == "generativelanguage.googleapis.com"
+        prompt = payload["contents"][0]["parts"][0]["text"]
+        prompts.append(json.loads(prompt.rsplit("\n\n", 1)[-1])["source"])
+        return gemini_extraction_response()
+
+    response = search_with_mocked_providers(respond)
+
+    assert response.status_code == 200
+    result = response.json()
+    assert (result["status"], result["suppliers"], result["warnings"]) == ("success", [], [])
+    assert prompts == ([] if title is None else [{"title": title, "content": ""}])
+
+
 def search_result(status="success", *, suppliers=(), warnings=()):
     return SearchResult(
         status=status,

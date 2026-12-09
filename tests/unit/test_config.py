@@ -131,7 +131,7 @@ def test_gemini_defaults_allow_startup_without_key(gemini_environment):
     }) == {
         "gemini_api_key": None,
         "gemini_timeout_s": 15.0,
-        "gemini_max_source_chars": 12_000,
+        "gemini_max_source_chars": 14_000,
         "gemini_max_output_tokens": 1800,
     }
 
@@ -159,6 +159,7 @@ def test_gemini_settings_read_environment_and_mask_the_key(gemini_environment):
 @pytest.mark.parametrize(("variable", "value"), [
     ("GEMINI_TIMEOUT_S", "0"), ("GEMINI_TIMEOUT_S", "inf"),
     ("GEMINI_MAX_SOURCE_CHARS", "0"), ("GEMINI_MAX_OUTPUT_TOKENS", "-1"),
+    ("GEMINI_MAX_SOURCE_CHARS", "14001"),
 ])
 def test_gemini_settings_reject_invalid_limits(gemini_environment, variable, value):
     from app.config import Settings

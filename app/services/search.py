@@ -14,7 +14,6 @@ from app.clients.tavily import TavilyClient, TavilyError
 from app.config import Settings
 from app.domain.deduplication import deduplicate_suppliers
 from app.domain.ranking import build_recommendation, rank_suppliers
-from app.domain.validation import validate_suppliers_with_rejections
 from app.models import (
     RecommendedSupplier,
     SearchRequest,
@@ -25,7 +24,10 @@ from app.models import (
     SupplierCandidate,
 )
 from app.observability import count_http_attempts, duration_ms, log_event
-from app.services.extractor import ExtractionError, Extractor
+from experiments.source_text_cleaning.extractor_v2 import ExtractionError, Extractor
+from experiments.source_text_cleaning.source_text_cleaner_v3 import clean_text
+from experiments.source_text_cleaning.validation_v2 import _visible
+from app.domain.minimal_validation import validate_suppliers_with_rejections
 
 
 logger = logging.getLogger(__name__)
@@ -122,8 +124,8 @@ class SearchService:
         started = loop.time()
         deadline = started + self._external_deadline_s
         queries = (
-            f"{request.product} оптом поставщики {request.region}",
-            f"{request.product} оптом поставщики доставка {request.region}",
+            f"{request.product} оптом отдел продаж телефон {request.region}",
+            f"{request.product} оптом условия доставки {request.region}",
         )
         stage_started = perf_counter()
         with count_http_attempts() as tavily_attempts:
@@ -144,15 +146,27 @@ class SearchService:
         semaphore = asyncio.Semaphore(self._extraction_concurrency)
         stop_extraction = False
 
-        async def extract(source: SourceDocument) -> list[SupplierCandidate] | SearchWarning | None:
+        async def extract(
+            source: SourceDocument,
+        ) -> tuple[SourceDocument, list[SupplierCandidate]] | SearchWarning | None:
             nonlocal stop_extraction
             async with semaphore:
                 if stop_extraction:
                     return None
                 if loop.time() >= deadline:
                     return SearchWarning.DEADLINE_EXCEEDED
+
+                cleaned_content, _ = clean_text(source.content, str(source.url))
+                cleaned_source = source.model_copy(update={"content": cleaned_content})
+                # Use the validator's complete lines and title for both stages.
+                title, content = _visible(cleaned_source, self._max_source_chars)
+                prepared_source = cleaned_source.model_copy(update={"title": title, "content": content})
+                if loop.time() >= deadline:
+                    return SearchWarning.DEADLINE_EXCEEDED
+                if not (title.strip() or content.strip()):
+                    return prepared_source, []
                 try:
-                    return await self._extractor.extract(source, request)
+                    return prepared_source, await self._extractor.extract(prepared_source, request)
                 except GeminiError as error:
                     if error.kind in {"rate_limit", "local_rate_limit"}:
                         stop_extraction = True
@@ -166,10 +180,7 @@ class SearchService:
             extractions = await _collect_before_deadline(
                 [partial(extract, source) for source in documents], deadline,
             )
-        extracted = [
-            (source, result) for source, result in zip(documents, extractions, strict=True)
-            if isinstance(result, list)
-        ]
+        extracted = [result for result in extractions if isinstance(result, tuple)]
         _log_stage(
             "extraction", stage_started, sources_processed=len(extracted),
             candidates=sum(len(result) for _, result in extracted),

@@ -10,8 +10,8 @@ from app.clients.tavily import TavilyClient
 from app.config import Settings
 from app.domain.validation import validate_suppliers
 from app.models import Evidence, GeoStatus, SearchRequest, SourceDocument, Supplier, SupplierCandidate
+from app.services import search
 from app.services.extractor import Extractor
-from app.services.search import SearchService
 
 REQUEST = SearchRequest(product="моцарелла", region="Москва")
 SELLER = "Сырный двор"
@@ -19,10 +19,10 @@ OFFER = f"{SELLER}: моцарелла оптом."
 REQUIRED_FIELDS = ("name", "product", "product_match", "is_b2b")
 
 
-def document(*lines, title="Каталог поставщиков"):
+def document(*lines, title="Каталог поставщиков", url="https://example.com/catalog"):
     return SourceDocument(
         id="tavily-1",
-        url="https://example.com/catalog",
+        url=url,
         title=title,
         content="\n".join(lines),
     )
@@ -211,7 +211,7 @@ def test_search_reports_rejection_reasons_from_validation(monkeypatch, caplog, i
     caplog.set_level(logging.INFO, logger="app")
     restriction = f"{SELLER}: моцарелла оптом, доставка в регион Москва не осуществляется."
     related_offer = f"{SELLER}: пармезан оптом."
-    source = document(OFFER, restriction, related_offer)
+    source = document(OFFER, restriction, related_offer, title=f"Моцарелла оптом | {SELLER}")
     accepted = candidate(source, price="500 ₽/кг", phone="+7 495 123-45-67")
     rejected = [
         candidate(source).model_copy(update={"source_id": "other"}),
@@ -223,9 +223,9 @@ def test_search_reports_rejection_reasons_from_validation(monkeypatch, caplog, i
     ]
     tavily = AsyncMock(spec=TavilyClient)
     tavily.search.side_effect = [[source], []]
-    service = SearchService(tavily, AsyncMock(spec=GeminiClient), settings=Settings(_env_file=None))
+    service = search.SearchService(tavily, AsyncMock(spec=GeminiClient), settings=Settings(_env_file=None))
     candidates = [accepted, *(rejected[index].model_copy(deep=True) for index in indexes)]
-    monkeypatch.setattr(Extractor, "extract", AsyncMock(return_value=candidates))
+    monkeypatch.setattr(search.Extractor, "extract", AsyncMock(return_value=candidates))
 
     result = asyncio.run(service.search(REQUEST))
 
@@ -290,10 +290,11 @@ def test_other_seller_evidence_is_removed_even_if_only_one_candidate_was_extract
     assert all(entry.quote != foreign for entry in supplier.evidence)
 
 
-def test_zilantia_title_confirms_delivery_with_location_unknown():
+@pytest.mark.parametrize("quote_kind", ["short", "full"])
+def test_zilantia_title_confirms_delivery_with_location_unknown(quote_kind):
     title = "Филе куриной грудки оптом в Казани с доставкой и по лучшим ценам | Зилантия"
     product = "Филе куриной грудки"
-    delivery = "в Казани с доставкой"
+    delivery = title if quote_kind == "full" else "в Казани с доставкой"
     content = (
         "О нас Клиентам Документы Отзывы Как стать клиентом Продукция Весь каталог "
         "Мясо Птица Яйцо Рыба Морепродукты Овощи, грибы Ягоды Масло, майонез Десерты "
@@ -324,13 +325,26 @@ def test_zilantia_title_confirms_delivery_with_location_unknown():
     assert supplier.location is None
     assert supplier.delivery_regions == "Казань"
     assert supplier.geo_status == GeoStatus.DELIVERY_CONFIRMED
-    assert any(entry.field == "delivery_to_target" and entry.quote == delivery for entry in supplier.evidence)
+    assert {entry.field: entry.quote for entry in supplier.evidence if entry.field.startswith("delivery_")} == {
+        "delivery_regions": delivery,
+        "delivery_to_target": delivery,
+    }
 
 
-def test_title_with_delivery_only_to_another_city_discards_delivery_evidence():
-    title = "Филе оптом в Казани с доставкой только по Самаре | Поставщик"
+@pytest.mark.parametrize(
+    ("title", "delivery_quote"),
+    [
+        ("Филе оптом в Самаре с доставкой | Поставщик", "в Самаре с доставкой"),
+        ("Филе оптом в Казани с доставкой только по Самаре | Поставщик", "в Казани с доставкой"),
+        ("Филе оптом в Казани с доставкой | Каталог поставщиков", "в Казани с доставкой"),
+    ],
+    ids=["other_city", "restriction", "other_seller"],
+)
+@pytest.mark.parametrize("quote_kind", ["short", "full"])
+def test_title_delivery_rejects_unsupported_city_or_seller(title, delivery_quote, quote_kind):
     offer = "Поставщик: филе оптом."
-    delivery_quote = "в Казани с доставкой"
+    if quote_kind == "full":
+        delivery_quote = title
     source = document(offer, title=title)
     item = candidate(
         source,
@@ -373,6 +387,24 @@ def test_title_restriction_before_offer_discards_delivery_evidence():
 
     assert supplier.delivery_regions is None
     assert supplier.geo_status == "needs_clarification"
+    assert all(entry.field not in {"delivery_regions", "delivery_to_target"} for entry in supplier.evidence)
+
+
+def test_body_quote_with_additional_text_is_not_the_full_delivery_title():
+    title = f"Моцарелла оптом в Москве с доставкой | {SELLER}"
+    body_quote = f"{title}. Доставка только по Самаре."
+    source = document(OFFER, body_quote, title=title)
+    item = candidate(
+        source,
+        delivery_regions="Москва",
+        delivery_to_target="confirmed",
+        quotes=dict.fromkeys(("delivery_regions", "delivery_to_target"), body_quote),
+    )
+
+    supplier, = validate_suppliers([item], source, REQUEST)
+
+    assert supplier.geo_status is GeoStatus.NEEDS_CLARIFICATION
+    assert supplier.delivery_regions is None
     assert all(entry.field not in {"delivery_regions", "delivery_to_target"} for entry in supplier.evidence)
 
 
@@ -482,6 +514,132 @@ def test_repeated_contact_without_seller_context_is_ambiguous():
 
     assert supplier.phone is None
     assert supplier.contact_available is False
+
+
+@pytest.mark.parametrize("quote_kind", ["isolated", "explicit"])
+def test_named_contact_block_preserves_full_phone_and_verbatim_evidence(quote_kind):
+    phone = "+7 (495) 123-45-67 доб. 109"
+    contact = f"Телефон компании «{SELLER}»: {phone}"
+    title = f"Моцарелла оптом | {SELLER}"
+    source = document("В продаже моцарелла оптом.", contact, title=title)
+    item = candidate(
+        source,
+        offer="моцарелла оптом",
+        phone="8 495 123 45 67 доб. 109",
+        quotes={"name": title, "phone": phone if quote_kind == "isolated" else contact},
+    )
+
+    supplier, = validate_suppliers([item], source, REQUEST)
+
+    assert supplier.phone == item.phone
+    assert supplier.contact_available is True
+    assert [(entry.source_id, entry.quote) for entry in supplier.evidence if entry.field == "phone"] == [
+        (source.id, contact),
+    ]
+
+
+@pytest.mark.parametrize("include_other_seller", [False, True], ids=["one_candidate", "both_candidates"])
+def test_phone_quote_cannot_cross_seller_listings(include_other_seller):
+    phone = "+7 958 588-15-36"
+    other_name = "Птицбург"
+    other_offer = f"{other_name}: моцарелла оптом."
+    other_contact = f"Телефон компании «{other_name}»: {phone}"
+    source = document(OFFER, other_offer, other_contact)
+    item = candidate(source, phone=phone, quotes={"phone": source.content})
+    other = candidate(source, offer=other_offer, name=other_name, phone=phone, quotes={"phone": other_contact})
+    candidates = [item, other] if include_other_seller else [item]
+
+    suppliers = validate_suppliers(candidates, source, REQUEST)
+
+    assert len(suppliers) == len(candidates)
+    assert suppliers[0].phone is None
+    assert suppliers[0].contact_available is False
+    assert all(entry.field != "phone" for entry in suppliers[0].evidence)
+    if include_other_seller:
+        assert suppliers[1].phone == phone
+        assert [entry.quote for entry in suppliers[1].evidence if entry.field == "phone"] == [other_contact]
+
+
+def test_catalog_profile_does_not_inherit_platform_phone_on_same_domain():
+    phone = "+7 495 123-45-67"
+    contact = f"Телефон: {phone}"
+    listing = document(
+        "О нас Клиентам Документы",
+        f"Контакты {contact} Позвонить Заказать",
+        OFFER,
+        title=f"Моцарелла оптом | {SELLER}",
+        url="https://example.com/catalog/seller",
+    )
+    platform = document(f"Телефон компании «Оператор каталога»: {phone}")
+    assert listing.url.host == platform.url.host
+    item = candidate(listing, phone=phone, quotes={"phone": contact})
+
+    supplier, = validate_suppliers([item], listing, REQUEST)
+
+    assert supplier.phone is None
+    assert supplier.contact_available is False
+    assert all(entry.field != "phone" for entry in supplier.evidence)
+
+
+def test_zilantia_phone_without_named_owner_stays_unconfirmed():
+    title = "Филе куриной грудки оптом в Казани с доставкой и по лучшим ценам | Зилантия"
+    phone = "+7 906 115-31-41"
+    contact = f"Телефон: {phone}"
+    source = SourceDocument(
+        id="zilantia",
+        url="https://zilantia.ru/page72734327.html",
+        title=title,
+        content=(
+            "О нас Клиентам Документы Отзывы Как стать клиентом Продукция Весь каталог "
+            "Мясо Птица Яйцо Рыба Морепродукты Овощи, грибы Ягоды Масло, майонез Десерты "
+            f"Поставщикам Контакты {contact} Позвонить Заказать"
+        ),
+    )
+    item = candidate(
+        source,
+        offer="Филе куриной грудки оптом",
+        name="Зилантия",
+        product="Филе куриной грудки",
+        phone=phone,
+        quotes={"name": title, "phone": contact},
+    )
+
+    supplier, = validate_suppliers([item], source, SearchRequest(product="куриное филе", region="Казань"))
+
+    assert supplier.phone is None
+    assert supplier.contact_available is False
+    assert all(entry.field != "phone" for entry in supplier.evidence)
+
+
+def test_isolated_phone_repeated_in_differently_named_blocks_is_ambiguous():
+    phone = "+7 495 123-45-67"
+    source = document(
+        OFFER,
+        f"Телефон компании «{SELLER}»: {phone}",
+        "Молочный склад: моцарелла оптом.",
+        f"Телефон компании «Молочный склад»: {phone}",
+    )
+    item = candidate(source, phone=phone, quotes={"phone": phone})
+
+    supplier, = validate_suppliers([item], source, REQUEST)
+
+    assert supplier.phone is None
+    assert supplier.contact_available is False
+    assert all(entry.field != "phone" for entry in supplier.evidence)
+
+
+def test_excerpt_cannot_confirm_phone_with_extension_cut_off():
+    phone = "+7 495 123-45-67"
+    contact_prefix = f"Телефон компании «{SELLER}»: {phone}"
+    source = document(OFFER, f"{contact_prefix} доб. 109")
+    item = candidate(source, phone=phone, quotes={"phone": contact_prefix})
+    limit = len(source.title) + source.content.index(contact_prefix) + len(contact_prefix)
+
+    supplier, = validate_suppliers([item], source, REQUEST, max_source_chars=limit)
+
+    assert supplier.phone is None
+    assert supplier.contact_available is False
+    assert all(entry.field != "phone" for entry in supplier.evidence)
 
 
 @pytest.mark.parametrize(
