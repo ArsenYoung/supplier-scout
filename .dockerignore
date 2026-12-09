@@ -6,11 +6,6 @@
 !app/static/css/*.css
 !app/static/css/bootstrap-LICENSE.txt
 !app/static/js/*.js
-!experiments/source_text_cleaning/extractor_v2.py
-!experiments/source_text_cleaning/source_text_cleaner_v3.py
-!experiments/source_text_cleaning/validation_v2.py
-!experiments/source_text_cleaning/validation_v3.py
-!experiments/source_text_cleaning/validation_v4.py
 
 **/.env*
 **/.venv

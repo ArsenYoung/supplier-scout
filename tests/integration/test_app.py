@@ -11,6 +11,7 @@ from pydantic import SecretStr
 from app.clients import gemini, tavily
 from app.config import Settings
 from app.models import GeoStatus, RecommendedSupplier, SearchRequest, SearchResult, SearchWarning
+from app.services import extractor
 from app.services.search import SearchService
 
 
@@ -122,9 +123,7 @@ def gemini_extraction_response(*suppliers):
 
 
 @pytest.mark.parametrize("fallback_status", [200, 429], ids=["fallback-recovers", "partial-on-fallback-limit"])
-def test_search_endpoint_runs_experimental_pipeline(search_with_mocked_providers, fallback_status, monkeypatch):
-    from experiments.source_text_cleaning import extractor_v2
-
+def test_search_endpoint_runs_production_pipeline(search_with_mocked_providers, fallback_status, monkeypatch):
     local_query = "Моцарелла оптом отдел продаж телефон Москва"
     delivery_query = "Моцарелла оптом условия доставки Москва"
     title = "Моцарелла оптом | Янтарь"
@@ -176,7 +175,7 @@ def test_search_endpoint_runs_experimental_pipeline(search_with_mocked_providers
         "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
     ]
     assert prompts[0][2] == {"title": title, "content": cleaned_excerpt}
-    assert all(rules == extractor_v2._RULES for _, rules, _ in prompts)
+    assert all(rules == extractor._RULES for _, rules, _ in prompts)
     result = response.json()
     expected = ("success", []) if fallback_status == 200 else ("partial", ["gemini_limit"])
     assert (result["status"], result["warnings"]) == expected

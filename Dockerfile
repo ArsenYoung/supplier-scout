@@ -4,7 +4,6 @@ WORKDIR /app
 
 COPY pyproject.toml ./
 COPY app/ ./app/
-COPY experiments/source_text_cleaning/ ./experiments/source_text_cleaning/
 RUN python -m pip install --no-cache-dir .
 
 EXPOSE 8080

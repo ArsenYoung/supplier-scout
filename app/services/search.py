@@ -13,7 +13,9 @@ from app.clients.gemini import GeminiClient, GeminiError
 from app.clients.tavily import TavilyClient, TavilyError
 from app.config import Settings
 from app.domain.deduplication import deduplicate_suppliers
+from app.domain.minimal_validation import validate_suppliers_with_rejections
 from app.domain.ranking import build_recommendation, rank_suppliers
+from app.domain.source_text import prepare_source
 from app.models import (
     RecommendedSupplier,
     SearchRequest,
@@ -24,10 +26,7 @@ from app.models import (
     SupplierCandidate,
 )
 from app.observability import count_http_attempts, duration_ms, log_event
-from experiments.source_text_cleaning.extractor_v2 import ExtractionError, Extractor
-from experiments.source_text_cleaning.source_text_cleaner_v3 import clean_text
-from experiments.source_text_cleaning.validation_v2 import _visible
-from app.domain.minimal_validation import validate_suppliers_with_rejections
+from app.services.extractor import ExtractionError, Extractor
 
 
 logger = logging.getLogger(__name__)
@@ -156,14 +155,10 @@ class SearchService:
                 if loop.time() >= deadline:
                     return SearchWarning.DEADLINE_EXCEEDED
 
-                cleaned_content, _ = clean_text(source.content, str(source.url))
-                cleaned_source = source.model_copy(update={"content": cleaned_content})
-                # Use the validator's complete lines and title for both stages.
-                title, content = _visible(cleaned_source, self._max_source_chars)
-                prepared_source = cleaned_source.model_copy(update={"title": title, "content": content})
+                prepared_source = prepare_source(source, self._max_source_chars)
                 if loop.time() >= deadline:
                     return SearchWarning.DEADLINE_EXCEEDED
-                if not (title.strip() or content.strip()):
+                if not ((prepared_source.title or "").strip() or prepared_source.content.strip()):
                     return prepared_source, []
                 try:
                     return prepared_source, await self._extractor.extract(prepared_source, request)

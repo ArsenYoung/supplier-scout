@@ -4,6 +4,12 @@ from collections.abc import Sequence
 
 from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
+from app.domain.source_text import (
+    PHONE_EXTENSION_LABEL,
+    PHONE_EXTENSION_START as _EXTENSION_START,
+    complete_content_lines,
+    omit_line_with_partial_phone,
+)
 from app.models import (
     DEFAULT_MAX_SOURCE_CHARS,
     Evidence,
@@ -16,14 +22,12 @@ from app.models import (
     source_excerpt,
 )
 
-_EXTENSION_LABEL = r"(?:доб\.?|добавочный|ext\.?)"
 _PHONE = re.compile(
     r"(?<![\w+])\+?\d(?:[ .()\-]*\d){9,14}"
-    rf"(?:\s*{_EXTENSION_LABEL}\s*\d+)?(?![\w-])",
+    rf"(?:\s*{PHONE_EXTENSION_LABEL}\s*\d+)?(?![\w-])",
     re.IGNORECASE,
 )
-_EXTENSION = re.compile(rf"{_EXTENSION_LABEL}\s*(\d+)$", re.IGNORECASE)
-_EXTENSION_START = re.compile(rf"\s*{_EXTENSION_LABEL}(?=\s|\d|\Z)", re.IGNORECASE)
+_EXTENSION = re.compile(rf"{PHONE_EXTENSION_LABEL}\s*(\d+)$", re.IGNORECASE)
 _EMAIL = re.compile(r"(?<![\w.+@-])[\w.+%-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.IGNORECASE)
 _URL = re.compile(r"https?://[^\s<>\x22\x27«»]+", re.IGNORECASE)
 _URL_TYPE = TypeAdapter(AnyHttpUrl)
@@ -479,12 +483,8 @@ def validate_suppliers_with_rejections(
     title, content = source_excerpt(source, max_source_chars)
     texts = normalize_whitespace(title), normalize_whitespace(content)
     # Structural evidence needs complete lines and a complete title.
-    if source.content[len(content):len(content) + 1] not in ("", "\n", "\r"):
-        content = content.rpartition("\n")[0]
-    phone_content = content
-    if _EXTENSION_START.match(source.content, len(phone_content)):
-        # The next line can continue the last visible number with an extension.
-        phone_content = phone_content.rstrip().rpartition("\n")[0]
+    content = complete_content_lines(source, content)
+    phone_content = omit_line_with_partial_phone(source, content)
     phone_texts = (title if title == (source.title or "") else "", phone_content)
     # Offer-level evidence can extend a unique quoted product fragment, limited to one offer.
     offer_anchors = [_offer_anchors(candidate, source, texts) for candidate in candidates]
