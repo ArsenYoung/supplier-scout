@@ -17,8 +17,18 @@ htmlcov/
 .vscode/
 
 # Research and experiments
-/experiments/
+/experiments/*
+!/experiments/source_text_cleaning/
+/experiments/source_text_cleaning/*
+!/experiments/source_text_cleaning/extractor_v2.py
+!/experiments/source_text_cleaning/source_text_cleaner_v3.py
+!/experiments/source_text_cleaning/validation_v2.py
+!/experiments/source_text_cleaning/validation_v3.py
+!/experiments/source_text_cleaning/validation_v4.py
+/evaluation/
 /TZ.pdf
 /tavily*.json
 /board.excalidraw
+/supplier_scout.egg-info/
+/logs/
 EOF

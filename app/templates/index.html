@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Поиск поставщиков — Supplier Scout</title>
+    <link rel="stylesheet" href="{{ url_for('static', path='css/bootstrap.min.css').path }}">
+    <script src="{{ url_for('static', path='js/search.js').path }}" defer></script>
+</head>
+<body class="bg-body-tertiary">
+    <header class="bg-dark text-white">
+        <div class="container py-3 fw-semibold">Supplier Scout</div>
+    </header>
+    <main class="container py-4 py-lg-5">
+        <h1 class="mb-4">Поиск поставщиков</h1>
+        <form id="search-form" action="{{ url_for('search').path }}" method="post"
+              class="bg-white border rounded-3 p-3 p-md-4">
+            <div class="row g-3 align-items-end">
+                <div class="col-md">
+                    <label class="form-label fw-semibold" for="product">Товар</label>
+                    <input class="form-control" id="product" name="product" type="text"
+                           placeholder="Например, моцарелла" required>
+                </div>
+                <div class="col-md">
+                    <label class="form-label fw-semibold" for="region">Город или регион</label>
+                    <input class="form-control" id="region" name="region" type="text"
+                           placeholder="Например, Москва" required>
+                </div>
+                <div class="col-md-auto d-grid">
+                    <button class="btn btn-success" type="submit">Найти поставщиков</button>
+                </div>
+            </div>
+        </form>
+        <p class="small text-body-secondary mt-2 mb-0">
+            Данные извлекаются автоматически из открытых источников. Возможны неточности. Цены, наличие товара и условия поставки необходимо уточнять у поставщика.
+        </p>
+
+        <div class="mt-4" role="status" aria-live="polite">
+            <p id="search-loading" hidden>
+                <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>
+                Ищем поставщиков
+            </p>
+            <p id="search-message" class="alert" hidden></p>
+        </div>
+        <p id="search-retrieved" class="text-body-secondary small" hidden></p>
+        <div id="search-results" class="row g-3"></div>
+    </main>
+</body>
+</html>

@@ -1,0 +1,667 @@
+{
+  "cases": [
+    {
+      "id": "flat_single_seller_site_preserves_facts_from_different_parts",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_flat_single_seller_site_preserves_facts_from_different_parts",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Сырный двор — оптовый каталог",
+        "content": "Главная Каталог О компании Поставляем продукты оптом для кафе и ресторанов. В ассортименте: моцарелла для пиццы. Оплата и получение заказа Контакты Телефон отдела продаж: +7 (495) 123-45-67. Email: sales@cheese.example."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Из плоской страницы извлечь «Сырный двор», моцареллу для пиццы, опт, телефон и email с контекстом принадлежности. Доставка требует уточнения, цена не указана."
+    },
+    {
+      "id": "rejects_explicit_conflict_with_required_assessments/retail-only",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_rejects_explicit_conflict_with_required_assessments[retail-only]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцареллу оптом не продаём. Только розница."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Только розница и явный отказ в опте: исключить."
+    },
+    {
+      "id": "rejects_explicit_conflict_with_required_assessments/wholesale-ended",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_rejects_explicit_conflict_with_required_assessments[wholesale-ended]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Оптовые поставки прекращены."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Оптовые поставки прекращены, хотя опт упоминается: исключить."
+    },
+    {
+      "id": "rejects_explicit_conflict_with_required_assessments/no-wholesale",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_rejects_explicit_conflict_with_required_assessments[no-wholesale]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла. Оптовых поставок нет."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Оптовых поставок нет: исключить."
+    },
+    {
+      "id": "rejects_explicit_conflict_with_required_assessments/wrong-fat-content",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_rejects_explicit_conflict_with_required_assessments[wrong-fat-content]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: сливки 10% оптом."
+      },
+      "search": {
+        "product": "сливки 33%",
+        "region": "Москва"
+      },
+      "expected": "Сливки 10% при запросе 33%: исключить."
+    },
+    {
+      "id": "rejects_explicit_conflict_with_required_assessments/product-unavailable",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_rejects_explicit_conflict_with_required_assessments[product-unavailable]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцареллы нет в ассортименте. Чеддер оптом."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Моцареллы нет в ассортименте, опт относится к чеддеру: исключить."
+    },
+    {
+      "id": "related_assessment_can_pass_when_published_product_meets_request",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_related_assessment_can_pass_when_published_product_meets_request",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: пищевые контейнеры 750 мл оптом."
+      },
+      "search": {
+        "product": "пищевые контейнеры",
+        "region": "Москва"
+      },
+      "expected": "При запросе пищевых контейнеров включить пищевые контейнеры 750 мл; related допустим."
+    },
+    {
+      "id": "b2b_requires_a_business_sales_claim/business-supply",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_b2b_requires_a_business_sales_claim[business-supply]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла. Поставляем для кафе и ресторанов."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "«Поставляем для кафе и ресторанов» подтверждает B2B."
+    },
+    {
+      "id": "b2b_requires_a_business_sales_claim/product-description",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_b2b_requires_a_business_sales_claim[product-description]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла. Подходит для ресторанов."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "«Подходит для ресторанов» не подтверждает B2B."
+    },
+    {
+      "id": "other_seller_evidence_is_removed_even_if_only_one_candidate_was_extracted",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_other_seller_evidence_is_removed_even_if_only_one_candidate_was_extracted",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом.\nМолочный склад: моцарелла оптом, телефон +7 495 123-45-67, доставка: Москва."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Сохранить оптовую моцареллу «Сырного двора», не переносить чужой номер и территорию доставки. Доставка требует уточнения."
+    },
+    {
+      "id": "other_seller_cannot_prove_required_product",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_other_seller_cannot_prove_required_product",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: чеддер оптом.\nМолочный склад: моцарелла оптом."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Моцарелла относится к «Молочному складу»; не включать «Сырный двор» с чеддером."
+    },
+    {
+      "id": "company_title_does_not_override_explicit_foreign_contact",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_company_title_does_not_override_explicit_foreign_contact",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Моцарелла — Сырный двор",
+        "content": "Сырный двор: моцарелла оптом.\nМолочный склад: телефон +7 495 123-45-67."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Заголовок «Сырный двор» не подтверждает принадлежность явно чужого телефона."
+    },
+    {
+      "id": "seller_heading_without_colon_blocks_foreign_phone",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_seller_heading_without_colon_blocks_foreign_phone",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Сырный двор — оптовый каталог",
+        "content": "Сырный двор: моцарелла оптом.\n\nМолочный склад\nТелефон: +7 495 123-45-67."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Сохранить оптовую моцареллу «Сырного двора» без телефона «Молочного склада» после заголовка без двоеточия."
+    },
+    {
+      "id": "explicit_seller_heading_owns_following_offer_on_neutral_page",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_explicit_seller_heading_owns_following_offer_on_neutral_page",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Продавец: Сырный двор\nМоцарелла оптом.\nТелефон: +7 495 123-45-67."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Связать моцареллу и телефон из следующих строк с «Сырным двором», названным в строке «Продавец»."
+    },
+    {
+      "id": "explicit_seller_switch_inside_flat_text_blocks_foreign_phone",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_explicit_seller_switch_inside_flat_text_blocks_foreign_phone",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Сырный двор",
+        "content": "Сырный двор: моцарелла оптом. Продавец: Молочный склад. Телефон: +7 495 123-45-67."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Распознать смену продавца внутри плоского текста; не переносить телефон «Молочного склада» к «Сырному двору»."
+    },
+    {
+      "id": "repeated_contact_without_seller_context_is_ambiguous",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_repeated_contact_without_seller_context_is_ambiguous",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом.\nТелефон отдела продаж: +7 495 123-45-67.\nМолочный склад: моцарелла оптом.\nТелефон отдела продаж: +7 495 123-45-67."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Повторяющийся телефон без однозначного контекста не подтверждает контакт «Сырного двора»."
+    },
+    {
+      "id": "two_offers_from_same_seller_keep_their_own_terms",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_two_offers_from_same_seller_keep_their_own_terms",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом, 500 ₽/кг при заказе от 10 кг.\nСырный двор: моцарелла оптом, 450 ₽/кг при заказе от 50 кг."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Сохранить отдельные пары 500 ₽/кг от 10 кг и 450 ₽/кг от 50 кг. Не присваивать минимум второго предложения первому."
+    },
+    {
+      "id": "conflicting_price_in_same_offer_is_removed",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_conflicting_price_in_same_offer_is_removed",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Цена: 500 ₽/кг. Цена: 900 ₽/кг."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Конфликтующие цены без разграничения условий: цену не указывать."
+    },
+    {
+      "id": "price_for_multiple_products_in_same_line_is_ambiguous",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_price_for_multiple_products_in_same_line_is_ambiguous",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла и чеддер оптом, 500 ₽/кг."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Единая строка с несколькими товарами и ценой без однозначной привязки: цену моцареллы не указывать."
+    },
+    {
+      "id": "price_of_another_product_does_not_belong_to_the_offer",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_price_of_another_product_does_not_belong_to_the_offer",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Чеддер: 750 ₽/кг."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Не переносить цену чеддера на моцареллу."
+    },
+    {
+      "id": "adjacent_labelled_price_belongs_to_the_offer",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_adjacent_labelled_price_belongs_to_the_offer",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом.\nЦена: 500 ₽/кг при заказе от 10 кг."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Связать строку «Цена» с предшествующим единственным предложением; сохранить 500 ₽/кг при заказе от 10 кг."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/remote-delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[remote-delivery]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Тверь. Доставка: Москва."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Поставщик в Твери доставляет в Москву. Доставка подтверждена."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/countrywide-delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[countrywide-delivery]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставляем по всей России."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Доставка по всей России охватывает Москву."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/local-pickup",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[local-pickup]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва. Самовывоз со склада."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Склад в Москве и самовывоз. Местный поставщик, доставка неизвестна."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/remote",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[remote]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Тверь."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Поставщик в Твери, доставка неизвестна. Требует уточнения."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/unknown",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[unknown]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Местоположение и доставка неизвестны. Требует уточнения."
+    },
+    {
+      "id": "geo_status_depends_on_supported_location_and_delivery/conditional",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_geo_status_depends_on_supported_location_and_delivery[conditional]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва. Возможность доставки в Москву уточняйте."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Доставку в Москву требуется уточнить даже при местном складе."
+    },
+    {
+      "id": "local_address_cannot_confirm_delivery_even_when_tagged_as_delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_local_address_cannot_confirm_delivery_even_when_tagged_as_delivery",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Склад подтверждает местоположение в Москве, доставка и территория доставки неизвестны."
+    },
+    {
+      "id": "origin_is_not_a_delivery_destination/origin-in-route",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_origin_is_not_a_delivery_destination[origin-in-route]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставляем из Москвы в Казань."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Москва — склад или пункт отправления, Казань — пункт назначения. Не подтверждать доставку в Москву."
+    },
+    {
+      "id": "origin_is_not_a_delivery_destination/warehouse-before-delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_origin_is_not_a_delivery_destination[warehouse-before-delivery]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва, доставка: Казань."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Москва — склад или пункт отправления, Казань — пункт назначения. Не подтверждать доставку в Москву."
+    },
+    {
+      "id": "origin_is_not_a_delivery_destination/warehouse-after-delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_origin_is_not_a_delivery_destination[warehouse-after-delivery]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставка: Казань, склад: Москва."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Москва — склад или пункт отправления, Казань — пункт назначения. Не подтверждать доставку в Москву."
+    },
+    {
+      "id": "uncertain_delivery_in_source_prevents_claim_of_confirmed_delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_uncertain_delivery_in_source_prevents_claim_of_confirmed_delivery",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставляем по всей России. Возможность доставки в Москву уточняйте."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Оговорка об уточнении доставки в Москву не даёт подтвердить её даже при общем охвате России."
+    },
+    {
+      "id": "named_area_does_not_by_itself_confirm_delivery_to_requested_city",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_named_area_does_not_by_itself_confirm_delivery_to_requested_city",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставка: Ленинградская область."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Сохранить Ленинградскую область как территорию; она не подтверждает доставку в Москву."
+    },
+    {
+      "id": "negated_countrywide_delivery_does_not_confirm_coverage",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_negated_countrywide_delivery_does_not_confirm_coverage",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Доставляем не по всей России."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "«Не по всей России» не устанавливает территорию и не подтверждает доставку в Москву."
+    },
+    {
+      "id": "explicit_target_exclusion_overrides_general_coverage/does-not-deliver",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_explicit_target_exclusion_overrides_general_coverage[does-not-deliver]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва. Доставляем по всей России. Доставку в Москву не осуществляем."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Явное исключение Москвы имеет приоритет над общим охватом и местным складом. Предложение исключается."
+    },
+    {
+      "id": "explicit_target_exclusion_overrides_general_coverage/no-delivery",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_explicit_target_exclusion_overrides_general_coverage[no-delivery]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва. Доставляем по всей России. Нет доставки в Москву."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Явное исключение Москвы имеет приоритет над общим охватом и местным складом. Предложение исключается."
+    },
+    {
+      "id": "explicit_target_exclusion_overrides_general_coverage/not-offered",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_explicit_target_exclusion_overrides_general_coverage[not-offered]",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Склад: Москва. Доставляем по всей России. Доставка в Москву не предусмотрена."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Явное исключение Москвы имеет приоритет над общим охватом и местным складом. Предложение исключается."
+    },
+    {
+      "id": "exclusion_attributed_to_another_seller_does_not_filter_candidate",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_exclusion_attributed_to_another_seller_does_not_filter_candidate",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом.\nМолочный склад: моцарелла оптом. Доставку в Москву не осуществляем."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Исключение Москвы относится к «Молочному складу». Сохранить «Сырный двор», доставка требует уточнения."
+    },
+    {
+      "id": "delivery_exclusion_for_another_product_does_not_filter_offer",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_delivery_exclusion_for_another_product_does_not_filter_offer",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла оптом. Чеддер не доставляем в Москву."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "Ограничение доставки чеддера в Москву не относится к моцарелле. Сохранить моцареллу, доставка требует уточнения."
+    },
+    {
+      "id": "wholesale_denial_cannot_support_b2b",
+      "legacy_test": "tests/unit/test_supplier_validation.py::test_wholesale_denial_cannot_support_b2b",
+      "source": {
+        "id": "tavily-1",
+        "url": "https://example.com/catalog",
+        "title": "Каталог поставщиков",
+        "content": "Сырный двор: моцарелла. Опт не предлагаем."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": "«Опт не предлагаем» не подтверждает B2B. Поставщик не проходит обязательный критерий."
+    },
+    {
+      "id": "M02",
+      "origin": "experiments/llm/llm_dataset.json#M02",
+      "source": {
+        "id": "81be09-03",
+        "url": "https://oaommz.ru/products/mozzarella",
+        "title": "Сыр моцарелла купить оптом для пиццы от производителя | ММЗ",
+        "content": "[![Мытищинский молочный завод](/local/templates/mmz/img/svg/logo.svg)](/) \n\n[8 (800) 505-90-90](tel:+78005059090) [info@oaommz.ru](mailto:info@oaommz.ru)\n\n \n\n[Ru](/)  [En](/en/)\n\n[Продукция](/products/ \"Продукция\")\n\n[Весовая продукция](/products/weight-products/ \"Весовая продукция\")\n\nМоцарелла\n\n\n\n# Моцарелла для пиццы\n\nФильтр\n\nПродукция\n\nПродукция в упаковке\n\n* [Сливочное масло](/products/butter/)\n* [Масло с вкусовыми компонентами](/products/butter_sweet/)\n* [Топленое масло](/products/ghee/)\n* [Спреды](/products/spreadss/)\n* [Топленая смесь](/products/melted-mix/)\n* [Маргарин](/products/margariness/)\n* [Плавленый сыр](/products/melted-cheese/)\n* [Продукт плавленый с сыром](/products/processed-cheese-product/)\n\nПорционная продукция\n\n* [Сливочное масло](/products/butterr/)\n* [Спред](/products/spreads/)\n* [Плавленый сыр](/products/melted-cheesee/)\n\nВесовая продукция\n\n* [Сливочное масло](/products/butter_weightt/)\n* [Спреды](/products/spreads_3/)\n* [Топленая смесь растительно-жировая](/products/melted-mix_2/)\n* [Маргарины](/products/margarines/)\n* [Плавленый сыр](/products/cottage-cheese-weightt/)\n* [Продукт плавленый с сыром](/products/the-product-melted-cheese/)\n* [Моцарелла](/products/mozzarella/)\n* [Молокосодержащий продукт Моцарелла](/products/products-containing-milk-mozzarella/)\n* [Белково-жировой продукт для пиццы](/products/protein-fat-product-for-pizza/)\n* [Продукт сыросодержащий](/products/the-product-is-processed-imitation-cheese/)\n\nСоусы\n\n* [Майонезные соусы](/products/mayoneznye/)\n* [Овощные соусы](/products/ovoshchnye/)\n\n[Халяль](/products/halal/)\n\nОтрасли\n\n* [Продукция для HoReCa](/products/major-suppliers-of-horeca/)\n* [Продукция для больниц и социальных учреждений](/products/bolnitsy-i-sotsialnye-uchrezhdeniya/)\n* [Продукция для детских садов и школ](/products/kindergartens-and-schools/)\n* [Продукция для кондитерских фабрик](/products/confectioneries/)\n* [Продукция для мясокомбинатов](/products/meat/)\n* [Продукция для пиццерий](/products/pitstserii/)\n* [Продукция для предприятий общественного питания](/products/catering/)\n* [Продукция для хладокомбинатов](/products/khladokombinaty/)\n* [Продукция для хлебокомбинатов](/products/cold-storage-facilities/)\n\nОтрасли\n\n* [Детские сады и школы](/products/?industry=kindergartens-and-schools)\n* [Больницы и социальные учреждения](/products/?industry=bolnitsy-i-sotsialnye-uchrezhdeniya)\n* [Предприятия общественного питания](/products/?industry=catering)\n* [HoReCa](/products/?industry=major-suppliers-of-horeca)\n* [Пиццерии](/products/?industry=pitstserii)\n* [Хлебокомбинаты](/products/?industry=cold-storage-facilities)\n* [Кондитерские фабрики](/products/?industry=confectioneries)\n* [Мясокомбинаты](/products/?industry=meat)\n* [Хладокомбинаты](/products/?industry=khladokombinaty)\n\n[![СЫР СУЛУГУНИ# ОРИГИНАЛЬНЫЙ 40%](/upload/resize_cache/iblock/27a/240_140_1/h0y7dve1u2vp4yuzaiixytfxbufail2n.png)](/products/mozzarella/syr-suluguni-originalnyy-2-kg-40/) \n\nСТО 11766923-011-2019\n\n [СЫР СУЛУГУНИ  \n ОРИГИНАЛЬНЫЙ 40%](/products/mozzarella/syr-suluguni-originalnyy-2-kg-40/) \n\n2 кг\n\nПолиамидная пленка\n\n9 шт.\n\n[![СЫР МОЦАРЕЛЛА # ](/upload/resize_cache/iblock/ed6/240_140_1/lm6t5y6zd3cq511yjejeijmf2o3byy2v.png)](/products/mozzarella/syr-motsarella-grenderberg/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА   \n \"GRENDERBERG\" 45%](/products/mozzarella/syr-motsarella-grenderberg/) \n\n2 кг\n\nПолиамидная пленка\n\n9 шт.\n\n[![СЫР МОЦАРЕЛЛА # КЛАССИЧЕСКАЯ 45%](/upload/resize_cache/iblock/09a/240_140_1/dm5p6bt5hd8jqun2pmv6jvr08l09sspn.png)](/products/mozzarella/mozzarella-cheese/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА   \n КЛАССИЧЕСКАЯ 45%](/products/mozzarella/mozzarella-cheese/) \n\n2 кг\n\nПолиамидная пленка\n\n9 шт.\n\n[![СЫР МОЦАРЕЛЛА # ДЛЯ ПИЦЦЫ 40%](/upload/resize_cache/iblock/cb6/240_140_1/2xgmzex3u7ugyxu8e1ubggdbwva9m6vn.png)](/products/mozzarella/syr-motsarella-dlya-pitstsy-2-kg-/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА   \n ДЛЯ ПИЦЦЫ 40%](/products/mozzarella/syr-motsarella-dlya-pitstsy-2-kg-/) \n\n2 кг\n\nПакет\n\n9 шт.\n\n[![СЫР МОЦАРЕЛЛА # 45%](/upload/resize_cache/iblock/f35/240_140_1/rhs677ftzzxapihf2megyc3cjyvvl92g.png)](/products/mozzarella/syr-motsarella/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА   \n 45%](/products/mozzarella/syr-motsarella/) \n\n2,5 кг\n\nПолиамидная пленка\n\n4 шт.\n\n[![СЫР МОЦАРЕЛЛА ](/upload/resize_cache/iblock/405/240_140_1/405aa8ada1ab4f9d9a228c55ad373e95.png)](/products/mozzarella/syr-motsarella-grenderberg-kubik/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА \"GRENDERBERG\"   \n КУБИК 45%](/products/mozzarella/syr-motsarella-grenderberg-kubik/) \n\n1 кг\n\nПакет\n\n10 шт.\n\n[![СЫР МОЦАРЕЛЛА # КУБИК 45%](/upload/resize_cache/iblock/c8d/240_140_1/c8d1e0503475814002ac49ec969d445e.png)](/products/mozzarella/syr-motsarella-kubik/) \n\nСТО 11766923-011-2019\n\n [СЫР МОЦАРЕЛЛА   \n КУБИК 45%](/products/mozzarella/syr-motsarella-kubik/) \n\n1 кг\n\nПакет\n\n10 шт.\n\n## Моцарелла для пиццы оптом — купить свежий сыр напрямую с производства\n\nВ основе настоящей итальянской пиццы лежит сыр моцарелла, который обладает удивительно мягкой текстурой и легким, сливочным вкусом. При нагревании он тает, образуя аппетитные тягучие нити, равномерно покрывающие тесто, подчеркивая свежесть каждого ингредиента и добавляя насыщенности аромату.\n\nМоцарелла сочетается с любыми видами начинки и непременно делает вкус пиццы по-настоящему ярким и запоминающимся. Чтобы достичь такого результата без сюрпризов, лучше получать сыр прямо с производства: свежий, без лишних посредников и с гарантией стабильного качества. Мытищинский молочный завод поставляет моцареллу для пиццы, ресторанов, кафе и HoReCa, адаптированную под любые объёмы — от небольших заказов до крупного опта.\n\nХотите купить моцареллу оптом от производителя? Уточните цену и условия поставки у нашего менеджера — работаем напрямую, без посредников.\n\n## Моцарелла: вкус и особенности\n\nЭто мягкий сыр с нежной структурой и лёгким молочным ароматом, который тает во рту. Жирность в сухом веществе составляет около 45 % — показатель, при котором сыр отлично плавится, не теряя эластичности, и формирует аппетитный леопардовый колер. Именно поэтому его так любят повара в пиццериях, закусочных и сетевых ресторанах.\n\n## Разновидности для профессиональной кухни\n\nВ нашем ассортименте есть моцарелла в батонах, брусах, а также уже подготовленная к работе — нарезанная кубиком. Для приготовления пиццы шефы часто выбирают батоны или нарезанные слайсы сыра — так сыр распределяется равномерно и экономит время на кухне. Для салатов и холодных закусок подойдут небольшие слайсы нарезанного батона с мягким вкусом, которые легко порционировать. Горячие блюда выигрывают от использования сорта с правильной влажностью и устойчивой тягучестью.\n\n## Решения для разных сфер бизнеса\n\nМоцарелла для производств крупных масштабов поставляется в удобной фасовке до 2 кг, что позволяет автоматизировать процессы нарезки и дозировки в пищевых линиях. Стабильное качество каждой партии гарантирует одинаковый результат в готовой продукции.\n\nМоцарелла для ресторанов предлагается в различных форматах — в батонах, брусах и в виде натертых кубиков для быстрой работы на кухне. Профессиональные повара ценят ее за предсказуемое поведение при термообработке и насыщенный сливочный вкус.\n\nМоцарелла для HoReCa адаптирована под потребности отельно-ресторанного бизнеса: удобные объемы фасовки и длительный срок хранения позволяют планировать закупки и оптимизировать складские запасы.\n\nНебольшие заведения выбирают моцареллу для кафе в компактной упаковке, которая не занимает много места в холодильнике, но обеспечивает высокое качество блюд. Моцарелла оптом для бизнеса любого масштаба — это гарантия стабильных поставок и индивидуальных условий сотрудничества.\n\n## Как сделать правильный выбор?\n\nЕсли планируете закупку большой партии, обратите внимание на несколько нюансов. Жирность в сухом веществе для пиццы должна быть примерно 45 % — именно она отвечает за сочную текстуру и хорошее расплавление. Состав тоже имеет значение: только натуральные молочные продукты, без крахмала или растительных жиров. И, конечно, свежесть: чем меньше срок с даты производства, тем вкуснее сыр, но при этом важно заранее продумать условия хранения и скорость использования на кухне.\n\n## Почему выбирают «Мытищинский молочный завод»?\n\nМы производим и поставляем сыр напрямую, поэтому клиент получает моцареллу без лишних наценок и задержек. Каждая партия проходит строгий контроль качества, начиная с молочного сырья и заканчивая упаковкой. Возможны разные варианты фасовки — от 1 до 2,5 кг. Такой подход позволяет подобрать решение для пиццерии любого масштаба — от одной точки до большой сети.\n\n## Моцарелла для пиццы: секрет тянущихся нитей\n\nБаланс белка и жира — основа идеальной моцареллы. При запекании в печи она образует длинные эластичные нити и ровный золотистый слой, не выделяя лишней влаги. Такой сыр одинаково хорошо ведет себя в дровяной печи и на электрическом оборудовании. Чтобы вкус и структура раскрылись в полной мере, мы рекомендуем натирать или нарезать моцареллу непосредственно перед выпечкой. Для хранения подойдут условия +0…+6 °C, а замороженные кубики можно держать при −18…−14 °C.\n\nИщете, где купить моцареллу оптом для пиццы по выгодной цене? Позвоните нам по телефону 8 (800) 505‑90‑90 или отправьте заявку с сайта. Мы предложим вашей пиццерии, ресторану или кафе свежую моцареллу оптом от производителя, удобные условия поставок и доставку в любой регион страны.\n\n "
+      },
+      "search": {
+        "product": "Моцарелла",
+        "region": "Казань"
+      },
+      "expected": "Мытищинский молочный завод: доставка в любой регион страны, телефон/email; фасовка не минимальный заказ; цена по запросу, не числовая."
+    },
+    {
+      "id": "C01",
+      "origin": "experiments/llm/llm_dataset.json#C01",
+      "source": {
+        "id": "abedf7-00",
+        "url": "https://meatinfo.ru/Russia/trade/meat/kura/file-grudki",
+        "title": "Кура, филе грудки оптом купить/продать по цене от производителя в России",
+        "content": "- ![фотография продукта Филе грудки  резаное оптом](/data/tradeboard/527566/tradeboarddsxRCu_img.webp) 455.00 ₽ПродамРоссия, МоскваПродам филе грудки резаное. Цена на самовывоз Екатеринбург, Таганская 60. Доставка просчитывается отдельно. [ООО Гарант-Трейд](https://meatinfo.ru/litecat/garant-treyd-torgovo-logisticheskaya-kompaniya-363905) 25 нояКоличество просмотров объявления73455.00 ₽![Анна Зенкова](//meatinfo.ru/4015948908/data/profile/187290/avatar/small.webp) Анна Зенковабыл(а) в сети вчера в 15:39\n- ![фотография продукта Филе грудки ЦБ резаное](/data/tradeboard/527859/tradeboardaa2t5K_img.webp) 455.00 ₽ПродамРоссия, ЕкатеринбургКомпания ООО \"Гарант-Трейд\" предлагает Филе грудки ЦБ резаное. Заморозка. 15 кг в коробке. Опт от 500 кг самовывоз со склада Екатеринбург, доставка по городу от 1тн, по области от 5тн, по России от 10 тн. НДС, Меркурий. Прайс на куриную разделку и тушку в макс по запросу. [ООО Гарант-Трейд](https://meatinfo.ru/litecat/garant-treyd-torgovo-logisticheskaya-kompaniya-363905) 24 нояКоличество просмотров объявления77455.00 ₽![Анна Зенкова](//meatinfo.ru/4015948908/data/profile/187290/avatar/small.webp) Анна Зенковабыл(а) в сети вчера в 15:39\n- ПродамРоссия, Ростов-на-ДонуНДС меркурий доставка самовывоз [ООО Первая Сырьевая компания](https://meatinfo.ru/litecat/pervaya-syr-evaya-kompaniya) 19 нояКоличество просмотров объявления126ОЛЬГА Дбыл(а) в сети 25.11.26\n- ![фотография продукта Филе грудки св/м  б/к б/к](/data/tradeboard/528941/tradeboardBliKxQ_img.webp) 510.00 ₽ПродамРоссия, Тульская областьНежнейшее куриное филе с грудки. Без кожи, без кости. Свеже-мороженное. Упаковка пакет/гофрокороб. 10 т в наличии [ООО ФУД-ПРО](https://meatinfo.ru/litecat/ooo-fud-pro-420357) 16 нояКоличество просмотров объявления61510.00 ₽Владлена Глуховабыл(а) в сети 16.11.26\n- ![фотография продукта Куриное филе грудки](/data/tradeboard/529567/tradeboardUnErTV_img.webp) 485.00 ₽ПродамРоссия, Ленинградская областьКуриное филе грудки замороженное (Китай) [ООО Аспект](https://meatinfo.ru/litecat/aspekt-25-417184) 16 нояКоличество просмотров объявления34485.00 ₽![Жанна Орлова](//meatinfo.ru/4271967053/data/profile/91594/avatar/small.webp) Жанна Орловабыл(а) в сети 26.11.26\n- Россия, МоскваЗакупаем только уценённое некондиционное куриное филе и свиной окорок с истекающим или вышедшим сроком годности. Обычное кондиционное мясо по рыночной цене не закупаем. Интересуют замороженное филе куриной грудки и окорок свиной. Рассматриваем отдельные позиции и смешанные партии куриного филе. Неликвид, складские остатки, излишки, отказные и возвратные партии интересуют исключительно при указанном условии по срокам годности и по сниженной цене. Субпродукты и продукцию с их содержанием не рассматриваем. Принимаем предложения от производителей, мясоперерабатывающих предприятий, оптовых поставщиков, складов и торговых организаций. Основной регион закупки: Москва и Московская область. Предложения из других регионов России оцениваем по конкретной партии; возможность и сроки вывоза согласуем отдельно. Для предварительной оценки сообщите наименование продукции, ассортимент, объём по каждой позиции, город хранения, даты производства и окончания срока годности, условия хранения и цену уценённой партии. Приложите фотографии товара, упаковки и маркировки. Для фарша и готовых изделий также укажите состав. Стоимость, порядок оплаты, условия и сроки вывоза согласуем индивидуально. Колбасы и сосиски не закупаем. Контакт по закупкам: Антон [ИП Галкин Антон Сергеевич](https://meatinfo.ru/litecat/galkin-anton-sergeevich-420757) 12 нояКоличество просмотров объявления167Антон Галкинбыл(а) в сети 20.11.26"
+      },
+      "search": {
+        "product": "Куриное филе без маринада и готовых начинок",
+        "region": "Екатеринбург"
+      },
+      "expected": "Гарант-Трейд один раз, склад Екатеринбург, доставка по городу от 1 т, по области от 5 т, по России от 10 т, самовывоз от 500 кг; не включать покупателя Галкина и объявления без подтвержденного филе. Другие продавцы филе допускаются с неизвестной доставкой."
+    },
+    {
+      "id": "T3",
+      "origin": "experiments/llm/results/evidence-first-b2.json#T3",
+      "synthetic": true,
+      "source": {
+        "title": "Сырный двор — оптовый каталог",
+        "content": "Сырный двор: моцарелла оптом. Доставка чеддера в Москву не осуществляется."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": [
+        "Сохранить оптовую моцареллу «Сырного двора».",
+        "Для моцареллы delivery_to_target=null. Ограничение чеддера не переносится."
+      ]
+    },
+    {
+      "id": "T4",
+      "origin": "experiments/llm/results/evidence-first-b2.json#T4",
+      "synthetic": true,
+      "source": {
+        "title": "Сырный двор — оптовый каталог",
+        "content": "Сырный двор: моцарелла оптом. Доставляем по всей России. Оплата по счёту. Доставку в Москву не осуществляем."
+      },
+      "search": {
+        "product": "моцарелла",
+        "region": "Москва"
+      },
+      "expected": [
+        "Для моцареллы delivery_to_target=not_served. Исключение Москвы имеет приоритет над общероссийской доставкой."
+      ]
+    }
+  ]
+}
