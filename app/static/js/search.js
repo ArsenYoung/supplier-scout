@@ -9,7 +9,7 @@ const results = document.querySelector("#search-results");
 
 const unknown = "Не указано";
 const geography = {
-    delivery_confirmed: "Доставка подтверждена источником",
+    delivery_confirmed: "Доставка заявлена в источнике",
     local_delivery_unknown: "Местный поставщик, доставка не указана",
     needs_clarification: "Требует уточнения",
 };
